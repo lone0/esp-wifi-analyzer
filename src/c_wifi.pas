@@ -81,6 +81,12 @@ function esp_wifi_set_storage(storage: cint): esp_err_t; cdecl; external;
 function esp_wifi_set_mode(mode: cint): esp_err_t; cdecl; external;
 function esp_wifi_set_country_code(country: PChar; ieee80211d: byte): esp_err_t; cdecl; external;
 function esp_wifi_start: esp_err_t; cdecl; external;
+{ esp_wifi_stop is registered as a shutdown handler by wifi_default.c when
+  WiFi goes through esp_wifi_init_default - this app drives init/start
+  directly, so it registers its own (see wifi_analyzer.pas): a soft
+  restart with the radio still up leaves the PHY/modem domain powered and
+  breaks the ROM bootloader's USB enumeration on this hub chain. }
+function esp_wifi_stop: esp_err_t; cdecl; external;
 function esp_wifi_scan_start(cfg: pointer; blocking: byte): esp_err_t; cdecl; external;
 function esp_wifi_scan_get_ap_num(num: pointer): esp_err_t; cdecl; external;
 function esp_wifi_scan_get_ap_records(num: pointer; records: pointer): esp_err_t; cdecl; external;

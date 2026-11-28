@@ -20,6 +20,7 @@ uses
   boardlvgl,
   SysUtils,         { IntToStr }
   c_wifi,           { esp_timer_get_time }
+  boardbattery,     { the board's battery monitor (BMGR facade) }
   chartdraw, chartplot, chartsmodel, apstore, scanner;
 
 const
@@ -47,6 +48,19 @@ const
   SCAN_OFF     = $555B60;
   TEXT_WHITE   = $FFFFFF;
   TEXT_DIM     = $9AA0A6;
+
+  { battery widget: cell-phone style shell + level bar in the status bar }
+  BAT_CHARGE_GREEN = $34C759;  { iOS charging green }
+  BAT_GREEN        = $4ADE80;  { healthy }
+  BAT_AMBER        = $FBBF24;  { low }
+  BAT_RED          = $F87171;  { critical }
+  BAT_TEXT         = $E5E9F0;
+  BAT_SHELL_BG     = $14161A;
+  BAT_SHELL_BORDER = $D0D7DE;
+  { battery current above this (mA) reads as charging }
+  BAT_CHARGE_MIN_MA = 3;
+  { LV_SYMBOL_CHARGE - the UTF-8 bytes of lv_symbol_def.h:204 }
+  LV_SYMBOL_CHARGE: PChar = #$EF#$83#$A7;
 
   { montserrat_14: label top = cairo baseline - (16 - 3) }
   LABEL_BASELINE_OFFSET = 13;
@@ -97,12 +111,14 @@ procedure lv_obj_set_style_border_width(obj: plv_obj_t; value: cint32;
   selector: cuint); cdecl; external;
 procedure lv_obj_set_style_pad_all(obj: plv_obj_t; value: cint32;
   selector: cuint); cdecl; external;
+procedure lv_obj_set_style_radius(obj: plv_obj_t; value: cint32;
+  selector: cuint); cdecl; external;
+procedure lv_obj_set_style_border_color(obj: plv_obj_t; value: cuint;
+  selector: cuint); cdecl; external;
 function wa_touch_indicator_start(indev: pointer): cbool; cdecl; external;
 procedure wa_ui_bus_acquire; cdecl; external;
 procedure wa_gesture_attach(target: plv_obj_t; cb: TWaGestureCb); cdecl; external;
 procedure wa_gesture_set_state(active_view, panel_open: cint32); cdecl; external;
-procedure wa_battery_widget_create(bar: plv_obj_t); cdecl; external;
-procedure wa_battery_widget_update; cdecl; external;
 
 var
   canvas_obj: plv_obj_t;
@@ -125,6 +141,13 @@ var
   last_ap_count: longint = -1;
   last_scan_busy: shortint = -1;
   last_bat_poll_us: int64 = 0;
+  { battery widget objects; the last values drawn (-2 = nothing yet, so
+    the first update always paints) }
+  bat_pct_lbl: plv_obj_t;
+  bat_body: plv_obj_t;
+  bat_fill: plv_obj_t;
+  last_bat_soc: integer = -2;
+  last_bat_chg: integer = -2;
   snap: TAPEntries;
   nets: TNetArray;
   fake_5g_nets: TNetArray;
@@ -228,11 +251,9 @@ var
   hlines: THistLines;
   util: TUtil13;
   ch, n_drawn: integer;
-  t0, t1, t2: int64;
   status_buf: string;
 begin
   wa_ui_bus_acquire;
-  t0 := esp_timer_get_time;
   for ch := 0 to 12 do
     util[ch] := scanner.ChannelUtilPM(ch + 1);
   n_drawn := Length(nets);
@@ -277,12 +298,8 @@ begin
       DrawHistoryView(Plot, hlines, labels);
     end;
   end;
-  t1 := esp_timer_get_time;
   SyncLabels(labels);
   lv_obj_invalidate(canvas_obj);
-  t2 := esp_timer_get_time;
-  writeln('PROF-O2: FullRepaint view=', active_view, ' 5g=', Ord(chartsmodel.ChBand5G),
-    ' nets=', n_drawn, ' | chartdraw=', t1 - t0, ' us | sync_labels=', t2 - t1, ' us');
 end;
 
 procedure InvalidateChannelStrip(ch: integer);
@@ -311,12 +328,136 @@ begin
   lv_obj_invalidate_area(canvas_obj, area);
 end;
 
+{ ---- battery widget: the readings come from the board's monitor
+  (TBoardBattery), polled by the tick; LVGL is touched only when the
+  drawn state changes ---- }
+
+procedure BatteryWidgetUpdate;
+var
+  soc, current_ma, voltage_mv, chg, fill_w: integer;
+  fill_hex, text_hex: LongWord;
+  txt: string;
+begin
+  if TBoardBattery.Read(soc, current_ma, voltage_mv) <> ESP_OK then
+  begin
+    soc := -1;
+    chg := 0;
+  end
+  else
+    chg := Ord(current_ma > BAT_CHARGE_MIN_MA);
+  if (soc = last_bat_soc) and (chg = last_bat_chg) then
+    exit;
+  last_bat_soc := soc;
+  last_bat_chg := chg;
+
+  if soc < 0 then
+  begin
+    lv_label_set_text(bat_pct_lbl, '--%');
+    lv_obj_set_style_text_color(bat_pct_lbl,
+      ColorMake((TEXT_DIM shr 16) and $FF, (TEXT_DIM shr 8) and $FF,
+        TEXT_DIM and $FF), LV_STYLE_MAIN);
+    lv_obj_set_size(bat_fill, 0, 8);
+    exit;
+  end;
+
+  if chg <> 0 then
+    txt := IntToStr(soc) + '% ' + LV_SYMBOL_CHARGE
+  else
+    txt := IntToStr(soc) + '%';
+  lv_label_set_text(bat_pct_lbl, PChar(txt));
+
+  if chg <> 0 then
+    fill_hex := BAT_CHARGE_GREEN
+  else if soc >= 30 then
+    fill_hex := BAT_GREEN
+  else if soc >= 15 then
+    fill_hex := BAT_AMBER
+  else
+    fill_hex := BAT_RED;
+
+  fill_w := (soc * 22 + 50) div 100;
+  if (soc > 0) and (fill_w < 2) then
+    fill_w := 2;
+  if fill_w > 22 then
+    fill_w := 22;
+  lv_obj_set_size(bat_fill, fill_w, 8);
+  lv_obj_set_style_bg_color(bat_fill,
+    ColorMake((fill_hex shr 16) and $FF, (fill_hex shr 8) and $FF,
+      fill_hex and $FF), LV_STYLE_MAIN);
+
+  if chg <> 0 then
+    text_hex := BAT_CHARGE_GREEN
+  else
+    text_hex := BAT_TEXT;
+  lv_obj_set_style_text_color(bat_pct_lbl,
+    ColorMake((text_hex shr 16) and $FF, (text_hex shr 8) and $FF,
+      text_hex and $FF), LV_STYLE_MAIN);
+  writeln('BAT: soc=', soc, '% chg=', chg, ' current=', current_ma,
+    ' mA voltage=', voltage_mv, ' mV');
+end;
+
+procedure BatteryWidgetCreate(bar: plv_obj_t);
+var
+  cap: plv_obj_t;   { the terminal nub; never referenced after creation }
+begin
+  { percentage + charging bolt text, left of the battery icon }
+  bat_pct_lbl := lv_label_create(bar);
+  lv_obj_set_style_text_font(bat_pct_lbl, @lv_font_montserrat_14,
+    LV_STYLE_MAIN);
+  lv_obj_set_style_text_color(bat_pct_lbl,
+    ColorMake((BAT_TEXT shr 16) and $FF, (BAT_TEXT shr 8) and $FF,
+      BAT_TEXT and $FF), LV_STYLE_MAIN);
+  lv_label_set_text(bat_pct_lbl, '--%');
+  lv_obj_set_pos(bat_pct_lbl, 232, 10);
+
+  { rounded cell-phone battery shell: 28x14, 2px border, 22x8 interior }
+  bat_body := lv_obj_create(bar);
+  lv_obj_set_pos(bat_body, 288, 11);
+  lv_obj_set_size(bat_body, 28, 14);
+  lv_obj_set_style_radius(bat_body, 4, LV_STYLE_MAIN);
+  lv_obj_set_style_bg_color(bat_body,
+    ColorMake((BAT_SHELL_BG shr 16) and $FF, (BAT_SHELL_BG shr 8) and $FF,
+      BAT_SHELL_BG and $FF), LV_STYLE_MAIN);
+  lv_obj_set_style_border_width(bat_body, 2, LV_STYLE_MAIN);
+  lv_obj_set_style_border_color(bat_body,
+    ColorMake((BAT_SHELL_BORDER shr 16) and $FF, (BAT_SHELL_BORDER shr 8) and $FF,
+      BAT_SHELL_BORDER and $FF), LV_STYLE_MAIN);
+  lv_obj_set_style_pad_all(bat_body, 1, LV_STYLE_MAIN);
+  lv_obj_remove_flag(bat_body, LV_OBJ_FLAG_SCROLLABLE or LV_OBJ_FLAG_CLICKABLE);
+
+  { proportional inner charge level bar }
+  bat_fill := lv_obj_create(bat_body);
+  lv_obj_set_pos(bat_fill, 0, 0);
+  lv_obj_set_size(bat_fill, 0, 8);
+  lv_obj_set_style_radius(bat_fill, 2, LV_STYLE_MAIN);
+  lv_obj_set_style_border_width(bat_fill, 0, LV_STYLE_MAIN);
+  lv_obj_set_style_pad_all(bat_fill, 0, LV_STYLE_MAIN);
+  lv_obj_set_style_bg_color(bat_fill,
+    ColorMake((BAT_GREEN shr 16) and $FF, (BAT_GREEN shr 8) and $FF,
+      BAT_GREEN and $FF), LV_STYLE_MAIN);
+  lv_obj_remove_flag(bat_fill, LV_OBJ_FLAG_SCROLLABLE or LV_OBJ_FLAG_CLICKABLE);
+
+  { positive terminal cap nub on the right side of the shell }
+  cap := lv_obj_create(bar);
+  lv_obj_set_pos(cap, 317, 15);
+  lv_obj_set_size(cap, 3, 6);
+  lv_obj_set_style_radius(cap, 1, LV_STYLE_MAIN);
+  lv_obj_set_style_border_width(cap, 0, LV_STYLE_MAIN);
+  lv_obj_set_style_pad_all(cap, 0, LV_STYLE_MAIN);
+  lv_obj_set_style_bg_color(cap,
+    ColorMake((BAT_SHELL_BORDER shr 16) and $FF, (BAT_SHELL_BORDER shr 8) and $FF,
+      BAT_SHELL_BORDER and $FF), LV_STYLE_MAIN);
+  lv_obj_remove_flag(cap, LV_OBJ_FLAG_SCROLLABLE or LV_OBJ_FLAG_CLICKABLE);
+
+  BatteryWidgetUpdate;
+end;
+
 procedure TickCb(timer: pointer); cdecl;
 var
   rev, util_rev, count: longword;
   status_buf: string;
   need_paint: boolean;
-  tp0, tp1: int64;
+  now_us: int64;
   pch: integer;
 begin
   if canvas_buf = nil then
@@ -361,11 +502,11 @@ begin
         (SCAN_OFF shr 8) and $FF, SCAN_OFF and $FF), LV_STYLE_MAIN);
   end;
 
-  tp0 := esp_timer_get_time;
-  if (last_bat_poll_us = 0) or (tp0 - last_bat_poll_us >= 5000000) then
+  now_us := esp_timer_get_time;
+  if (last_bat_poll_us = 0) or (now_us - last_bat_poll_us >= 5000000) then
   begin
-    last_bat_poll_us := tp0;
-    wa_battery_widget_update;
+    last_bat_poll_us := now_us;
+    BatteryWidgetUpdate;
   end;
 
   { Forced full redraw (after scan / after util sweep). Clear the flag
@@ -391,13 +532,9 @@ begin
       if Length(nets) = 0 then
         RefreshSnapshot;
       wa_ui_bus_acquire;
-      tp0 := esp_timer_get_time;
       PatchChannelUtilColumn(Plot, pch,
         scanner.ChannelUtilPM(pch), nets);
-      tp1 := esp_timer_get_time;
       InvalidateChannelStrip(pch);
-      writeln('PROF-O2: ColPatch ch=', pch, ' nets=', Length(nets),
-        ' | patch_draw=', tp1 - tp0, ' us');
     end;
     scanner.UtilPatchCh := 0;
     drawn_util_rev := util_rev;
@@ -676,7 +813,7 @@ begin
       TEXT_DIM and $FF), LV_STYLE_MAIN);
   lv_obj_set_pos(ap_label, 164, 10);
 
-  wa_battery_widget_create(bar);
+  BatteryWidgetCreate(bar);
 
   for i := 0 to VIEW_COUNT - 1 do
   begin
