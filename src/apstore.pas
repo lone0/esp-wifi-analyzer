@@ -101,6 +101,17 @@ var
   revision: longword = 0;
   mutex: pointer;
 
+{ Caller holds the store mutex. }
+procedure RebuildColorUsage;
+var
+  i: integer;
+begin
+  FillChar(color_used, SizeOf(color_used), 0);
+  for i := 0 to entry_count - 1 do
+    if entries[i].color_idx < AP_PALETTE_SLOTS then
+      color_used[entries[i].color_idx] := True;
+end;
+
 procedure APStoreInit;
 begin
   mutex := xSemaphoreCreateMutex;
@@ -120,7 +131,7 @@ begin
     for i := 0 to entry_count - 1 do
       entries[i] := Default(TAPEntry);
     entry_count := 0;
-    FillChar(color_used, SizeOf(color_used), 0);
+    RebuildColorUsage;
     Inc(revision);
   finally
     xSemaphoreGive(mutex);
@@ -133,9 +144,11 @@ var
   i, idx, oldest: integer;
   e: ^TAPEntry;
   slot: byte;
+  replaced: boolean;
 begin
   xSemaphoreTake(mutex, $FFFFFFFF);  { portMAX_DELAY }
   try
+    replaced := False;
     idx := -1;
     for i := 0 to entry_count - 1 do
       if (entries[i].bssid[0] = bssid[0]) and (entries[i].bssid[1] = bssid[1])
@@ -158,6 +171,7 @@ begin
           if entries[i].last_seen_ms < entries[oldest].last_seen_ms then
             oldest := i;
         idx := oldest;
+        replaced := True;
       end;
       entries[idx] := Default(TAPEntry);
       entries[idx].bssid[0] := bssid[0];
@@ -170,6 +184,8 @@ begin
                                     APStoreAssignColors, not at add time }
       if idx = entry_count then
         Inc(entry_count);
+      if replaced then
+        RebuildColorUsage;
     end;
 
     e := @entries[idx];
@@ -230,13 +246,11 @@ begin
         Inc(entries[i].miss_count);
       if entries[i].miss_count >= 2 then
       begin
-        { recycle the palette slot, then swap-remove: iteration order is
-          irrelevant (reads sort a copy) }
-        if entries[i].color_idx < AP_PALETTE_SLOTS then
-          color_used[entries[i].color_idx] := False;
+        { swap-remove: iteration order is irrelevant (reads sort a copy) }
         if i < entry_count - 1 then
           entries[i] := entries[entry_count - 1];
         Dec(entry_count);
+        RebuildColorUsage;
         Inc(revision);
         { do not Inc(i): the swapped-in entry is not examined yet }
       end
