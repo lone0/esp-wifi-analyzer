@@ -77,6 +77,77 @@ const wifi_init_config_t *wifi_default_init_config(void)
     return &cfg;
 }
 
+/* Stable, IDF-version-independent AP record for Pascal (all 1-byte fields,
+ * zero padding, no C bitfields or enum-size assumptions). */
+typedef struct {
+    uint8_t bssid[6];      /* 0..5   */
+    uint8_t ssid[33];      /* 6..38  */
+    uint8_t primary;       /* 39     */
+    uint8_t second_chan;   /* 40: 0=none, 1=above, 2=below */
+    int8_t  rssi;          /* 41     */
+    uint8_t width_mhz;     /* 42: 20, 40, 80, 160 */
+    uint8_t authmode;      /* 43     */
+} wa_ap_record_t;
+
+_Static_assert(sizeof(wa_ap_record_t) == 44, "wa_ap_record_t layout mismatch");
+
+static uint8_t wa_map_width_mhz(wifi_bandwidth_t bw, wifi_second_chan_t sec)
+{
+    switch (bw) {
+    case WIFI_BW20:      return 20;
+    case WIFI_BW40:      return 40;
+    case WIFI_BW80:
+    case WIFI_BW80_BW80: return 80;
+    case WIFI_BW160:     return 160;
+    default:
+        return (sec == WIFI_SECOND_CHAN_ABOVE ||
+                sec == WIFI_SECOND_CHAN_BELOW) ? 40 : 20;
+    }
+}
+
+esp_err_t wa_wifi_scan_start_all(void)
+{
+    wifi_scan_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.show_hidden = true;
+    return esp_wifi_scan_start(&cfg, true);
+}
+
+esp_err_t wa_wifi_scan_get_ap_records(uint16_t *num, wa_ap_record_t *out)
+{
+    if (num == NULL || out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (*num == 0) {
+        return ESP_OK;
+    }
+
+    wifi_ap_record_t *tmp = (wifi_ap_record_t *)malloc((size_t)(*num) * sizeof(wifi_ap_record_t));
+    if (tmp == NULL) {
+        *num = 0;
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = esp_wifi_scan_get_ap_records(num, tmp);
+    if (err == ESP_OK) {
+        for (uint16_t i = 0; i < *num; ++i) {
+            memcpy(out[i].bssid, tmp[i].bssid, 6);
+            memcpy(out[i].ssid, tmp[i].ssid, 33);
+            out[i].primary = tmp[i].primary;
+            switch (tmp[i].second) {
+            case WIFI_SECOND_CHAN_ABOVE: out[i].second_chan = 1; break;
+            case WIFI_SECOND_CHAN_BELOW: out[i].second_chan = 2; break;
+            default:                     out[i].second_chan = 0; break;
+            }
+            out[i].rssi = tmp[i].rssi;
+            out[i].width_mhz = wa_map_width_mhz(tmp[i].bandwidth, tmp[i].second);
+            out[i].authmode = (uint8_t)tmp[i].authmode;
+        }
+    }
+    free(tmp);
+    return err;
+}
+
 static lv_indev_t *wa_touch_indev;
 static lv_obj_t *wa_touch_dot;
 static uint32_t wa_touch_last;

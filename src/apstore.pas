@@ -45,6 +45,8 @@ type
     bssid: TBssid;
     ssid: string;
     channel: integer;
+    second_chan: byte;   { wifi_second_chan_t: 0=none, 1=above, 2=below }
+    width_mhz: byte;     { 20, 40, 80, 160 }
     rssi_hist: array[0..AP_HIST_LEN - 1] of shortint;  { ring: oldest at head }
     hist_head: byte;
     hist_count: byte;
@@ -63,7 +65,8 @@ procedure APStoreClear;
 { record one scan result (fields read from a C wifi_ap_record_t blob by
   the caller, which owns the offsets); now_ms from esp_timer }
 procedure APStoreAdd(const bssid: TBssid;
-  const ssid: string; channel: integer; rssi: shortint; now_ms: longword);
+  const ssid: string; channel, second_chan, width_mhz: integer;
+  rssi: shortint; now_ms: longword);
 
 function APStoreCount: integer;
 
@@ -139,7 +142,8 @@ begin
 end;
 
 procedure APStoreAdd(const bssid: TBssid;
-  const ssid: string; channel: integer; rssi: shortint; now_ms: longword);
+  const ssid: string; channel, second_chan, width_mhz: integer;
+  rssi: shortint; now_ms: longword);
 var
   i, idx, oldest: integer;
   e: ^TAPEntry;
@@ -191,6 +195,14 @@ begin
     e := @entries[idx];
     e^.ssid := ssid;
     e^.channel := channel;
+    if (second_chan >= 0) and (second_chan <= 2) then
+      e^.second_chan := byte(second_chan)
+    else
+      e^.second_chan := 0;
+    if (width_mhz >= 20) and (width_mhz <= 160) then
+      e^.width_mhz := byte(width_mhz)
+    else
+      e^.width_mhz := 20;
     e^.last_seen_ms := now_ms;
     slot := (e^.hist_head + e^.hist_count) mod AP_HIST_LEN;
     e^.rssi_hist[slot] := rssi;

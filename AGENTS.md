@@ -1,26 +1,27 @@
 # Agent 交接记录
 
-> 本文件由执行任务的 Agent 维护。它记录可复用的工作经验、当前状态和后续接手注意事项；稳定的产品需求与架构约束写在 `DESGIN.md`。
+> 本文件由执行任务的 Agent 维护。它记录可复用的工作经验、当前状态和后续接手注意事项；稳定的产品需求与架构约束写在 `DESIGN.md`。
 
 ## 维护规则
 
-- 开始任务前先阅读本文件，再阅读与任务相关的 `DESGIN.md` 和源码。
+- 开始任务前先阅读本文件，再阅读与任务相关的 `DESIGN.md` 和源码。
 - 只记录已验证的事实、可复用的命令、决策和阻塞点；不要把猜测写成结论。
 - 每次完成有意义的修改后，更新“当前状态”和“验证记录”。
 - 不覆盖其他 Agent 的有效记录；过时内容标记为已替代，并保留原因。
-- 硬件操作前确认目标是 Mosaico，遵守 `DESGIN.md` 中的端口和烧录纪律。
+- 硬件操作前确认目标是 Mosaico，遵守 `DESIGN.md` 中的端口和烧录纪律。
 - `esp-units.pas` 是子模块；主仓库中的修改若涉及它，先确认是否应提交子模块指针变化。
 - 跨设备迁移时，优先复用 UI 和 WiFi 扫描核心，只替换显示、触摸、芯片能力、板级初始化和 ESP-IDF 构建集成。
 
 ## 当前状态
 
 - 已将原 `README.md` 拆分为：
-  - `DESGIN.md`：目的、交付规格、实现原理、模块、ABI/链接、构建烧录和后续范围。
+  - `DESIGN.md`：目的、交付规格、实现原理、模块、ABI/链接、构建烧录和后续范围。
   - `AGENTS.md`：本交接记录。
 - `README.md` 现在仅作为项目入口和文档导航。
 - 本次文档修改未触碰 `esp-units.pas` 的既有工作树变化。
 - 当前工作树在本任务开始前已有 `esp-units.pas` 子模块修改，后续 Agent 不应擅自清理或回退。
 - 项目默认交付设备是 Mosaico；其他 ESP32 + 显示屏 + WiFi 设备属于可手动适配的移植目标。
+- 已完成 20/40 MHz WiFi 带宽支持：在 `wifi_cfg_shim.c` 中将 IDF 版本相关的 `wifi_ap_record_t` / `wifi_scan_config_t` 转换为固定 44 字节无填充的 `wa_ap_record_t`（`TWaApRecord`，含 `primary`/`second_chan`/`width_mhz`/`rssi`/`authmode`），`c_wifi.pas` 直接以强类型 record 成员访问；`apstore.pas` 透传 `second_chan` 与 `width_mhz`，`chartsmodel.pas` 通过 `NetCenter24G`（40 MHz Above=+2 / Below=-2）与 `width_mhz div 10` 绘制 20/40 MHz 钟形曲线并对齐标签与局部柱条修补；`main/CMakeLists.txt` 同步更新为链接 `espressif__esp_lcd_touch_cst9220`。
 
 ## 已验证的项目知识
 
@@ -86,13 +87,18 @@
 - 本次仅修改 Markdown 文档，未运行编译或烧录验证。
 - 根据项目方补充，明确了 ESP32 通用目标、UI/WiFi 两大可移植模块、交互优先调度策略和跨 ESP-IDF 工程迁移流程。
 - 根据项目方补充，移除了“图表渲染”和“设备交互”作为项目目的的表述，并将其改为实现分析中的模块详细设计。
-- 根据项目方要求，将 AP 着色的提交历史和 LRU 色槽回收缺口移入本文件；`DESGIN.md` 仅保留颜色分配、稳定性和回收契约，回收缺口留待后续修复。
+- 根据项目方要求，将 AP 着色的提交历史和 LRU 色槽回收缺口移入本文件；`DESIGN.md` 仅保留颜色分配、稳定性和回收契约，回收缺口留待后续修复。
 - 根据项目方补充，增加首次编译前验证两项 FPC 能力的门禁：foreign-thread TLS 按需初始化，以及 RV32 integer-to-single 数值转换修复。
 - 根据项目方补充，文档化 AP 模型的数据结构、生命周期、快照复制和任务边界；并记录当前扫描/UI 之间仍存在的信道占用数据与控制握手旁路。
+- 2026-12-07（20/40 MHz 带宽支持）：
+  - 工具链与前置检查：FPC `/Users/zhen_xin/Public/eim/fpc-cross/lib/fpc/3.3.1/ppcrossrv32`（3.3.1, `rv32imafc`），源码仓库 `/Users/zhen_xin/Public/FPCSource-esp-idf` 含 `1a20681eb8`（`riscv32: force int→real via fcvt instead of flw bitcast`，已通过 `-al` 汇编检查 `fcvt.s.w f10,x10`）；`esp-units.pas/units/freertos-fpc/fthreads.pp` 的 `SysRelocateThreadVar` 含 foreign-thread 按需 TLS 初始化。
+  - 编译探针（`build/compile_commands.json`，IDF v6.1.1）：`sizeof(wifi_ap_record_t)=92`，`second @40`（`WIFI_SECOND_CHAN_NONE=0 / ABOVE=1 / BELOW=2`），`bandwidth @84`（`WIFI_BW20=1 / WIFI_BW40=2 / WIFI_BW80=3 / WIFI_BW160=4 / WIFI_BW80_BW80=5`），`vht_ch_freq1 @88`。
+  - 主机单元测试：使用 macOS `fpc` 编译运行临时测试验证 `apstore` 透传 `second_chan`/`width_mhz` 与 `chartsmodel` 40 MHz 偏移中心（Above=+2 / Below=-2）、峰顶标签及局部柱条修补（`PASS: apstore + chartsmodel 20/40MHz checks`）。
+  - 固件构建与真机验证：`ESP_FPC_ROOT=/Users/zhen_xin/Public/eim/fpc-cross ESP_PYTHON_BIN=/Users/zhen_xin/.espressif/tools/python/v6.1.1/venv/bin esp-units.pas/scripts/build.sh src/wifi_analyzer.pas --soc esp32s31 -O2 -Fuboards/esp_mosaico --c src/wifi_cfg_shim.c ... --lib espressif__esp_lcd_touch_cst9220 ...` 成功生成 `src/wifi_analyzer.elf` 与 `src/wifi_analyzer.bin`；通过 `esptool --chip esp32s31 --no-stub --port /dev/cu.usbmodem113301 write-flash 0x8000 build/partition_table/partition-table.bin 0x10000 src/wifi_analyzer.bin` 烧录到 Mosaico 后，raw-fd 串口日志确认实时扫描稳定运行并区分 20/40 MHz AP（`WIFI-SCAN: I scan: 11 APs (20M:7 40M:3, store 11)`、`13 APs (20M:9 40M:3, store 12)`、`11 APs (20M:8 40M:3, store 12)`，`BAT: soc=100% ... voltage=4199 mV`）。
 
 ## 接手建议
 
-1. 修改功能前先确认是否影响 `DESGIN.md` 中的 ABI、分区、链接闭包或并发约束。
+1. 修改功能前先确认是否影响 `DESIGN.md` 中的 ABI、分区、链接闭包或并发约束。
 2. 处理 WiFi 结构体时，重新生成编译探针并同时检查 `sizeof` 与 `offsetof`。
 3. 处理 UI 性能时，优先使用 revision 门控和快照，不要把扫描或全量绘制移入 UI tick。
 4. 实现“当前范围与后续方向”中的功能时，补充对应的源码测试或真机验证，并在此文件追加结果。

@@ -197,7 +197,8 @@ begin
       continue;
     nets[n].ssid := snap[i].ssid;
     nets[n].channel := snap[i].channel;
-    nets[n].width_mhz := 20;   { TODO: map wifi_bandwidth_t per AP }
+    nets[n].second_chan := snap[i].second_chan;
+    nets[n].width_mhz := snap[i].width_mhz;
     nets[n].dbm := rssi;
     if snap[i].color_idx <= High(chartsmodel.PALETTE) then
       nets[n].color := chartsmodel.PALETTE[snap[i].color_idx]

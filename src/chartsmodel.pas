@@ -101,6 +101,7 @@ type
   TNet = record
     ssid: string;
     channel: integer;
+    second_chan: integer;  { 0=none/centered, 1=above(+2), 2=below(-2) }
     width_mhz: integer;
     dbm: integer;
     color: LongWord;   { resolved render color: palette slot or the
@@ -136,6 +137,7 @@ procedure ScrollChViewportByPixels(dx_px, plot_w: integer);
 procedure ResetChViewport;
 procedure SetChBand5G(enable: boolean);
 function Ch5GToColPos(ch: integer): Single; inline;
+function NetCenter24G(const net: TNet): Single; inline;
 procedure BuildFake5GNets(out out_nets: TNetArray);
 
 var
@@ -290,12 +292,25 @@ begin
     Result := -100.0;
 end;
 
+function NetCenter24G(const net: TNet): Single; inline;
+begin
+  Result := net.channel;
+  if net.width_mhz >= 40 then
+  begin
+    if net.second_chan = 1 then
+      Result := Result + 2.0
+    else if net.second_chan = 2 then
+      Result := Result - 2.0;
+  end;
+end;
+
 procedure BuildFake5GNets(out out_nets: TNetArray);
   procedure Put(idx: integer; const ssid: string; ch, w_mhz, dbm: integer;
     col: LongWord);
   begin
     out_nets[idx].ssid := ssid;
     out_nets[idx].channel := ch;
+    out_nets[idx].second_chan := 0;
     out_nets[idx].width_mhz := w_mhz;
     out_nets[idx].dbm := dbm;
     out_nets[idx].color := col;
@@ -492,7 +507,7 @@ begin
     color := nets[i].color;
     if not ChBand5G then
     begin
-      center := nets[i].channel;
+      center := NetCenter24G(nets[i]);
       bw := nets[i].width_mhz div 10;
       if bw < 1 then
         bw := 1;
@@ -539,7 +554,7 @@ begin
     if nets[i].dbm < DBM_MIN then
       continue;
     if not ChBand5G then
-      center := nets[i].channel
+      center := NetCenter24G(nets[i])
     else
     begin
       center := Ch5GToColPos(nets[i].channel);
@@ -658,7 +673,7 @@ begin
     if nets[i].dbm < DBM_MIN then
       continue;
     color := nets[i].color;
-    center := nets[i].channel;
+    center := NetCenter24G(nets[i]);
     bw := nets[i].width_mhz div 10;
     if bw < 1 then
       bw := 1;

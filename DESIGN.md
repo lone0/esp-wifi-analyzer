@@ -1,6 +1,6 @@
 # ESP WiFi Analyzer 项目设计
 
-> 文件名沿用项目约定：`DESGIN.md`。本文是项目的输入文档，描述“做什么、交付什么以及如何实现”，不记录某一次 Agent 执行的临时过程。
+> 本文是项目的输入与设计文档，描述“做什么、交付什么以及如何实现”，不记录某一次 Agent 执行的临时过程。
 
 ## 1. 项目目的
 
@@ -133,6 +133,8 @@ APStore 是 AP 扫描观测、最新状态和历史的唯一 AP 数据接口。�
   - `bssid`：身份键。
   - `ssid`：最近一次观测到的 SSID；空字符串表示隐藏或未广播 SSID。
   - `channel`：最近一次观测到的主信道。
+  - `second_chan`：辅助信道方向（`0`=无、`1`=Above/+2、`2`=Below/-2）。
+  - `width_mhz`：信道带宽（20/40/80/160 MHz，由 `wifi_bandwidth_t` 与 `second` 映射）。
   - `rssi_hist[0..95]`：最多 96 个 `shortint` RSSI 样本的环形缓冲区；扫描更新追加最新样本，容量满后覆盖最旧样本。
   - `hist_head`、`hist_count`：环形缓冲区最旧样本位置及有效样本数；有效数据按 `(hist_head + i) mod AP_HIST_LEN` 从旧到新读取。
   - `last_seen_ms`：最近观测时间，用于判断该记录是否被当前扫描周期看见。
@@ -191,23 +193,22 @@ AP 着色契约：
 
 ## 6. ABI 与链接方法
 
-### 6.1 编译探针
+### 6.1 稳定 C/Pascal ABI 转换层
 
-`c_wifi.pas` 中的结构体尺寸和字段偏移必须来自与本工程相同 compile command 的 C 编译探针，再通过 `nm`/`objdump` 读取结果，禁止手算。当前已验证：
+ESP-IDF 的 `wifi_ap_record_t`、`wifi_scan_config_t` 等结构体布局随 IDF 版本变化，因此在 `src/wifi_cfg_shim.c` 中用目标工程的 IDF 头文件完成字段读取并转换为固定布局、无填充的 44 字节 `wa_ap_record_t` / `TWaApRecord`（全 1 字节成员，由 `_Static_assert(sizeof(wa_ap_record_t) == 44)` 保证）：
 
 ```text
-sizeof(wifi_ap_record_t)  = 92
-bssid                      @ 0
-ssid                       @ 6
-primary                    @ 39
-rssi                       @ 44
-authmode                   @ 48
-
-sizeof(wifi_scan_config_t) = 44
-show_hidden                @ 9
+sizeof(wa_ap_record_t) = 44  (all 1-byte fields, zero padding)
+bssid[6]               @ 0
+ssid[33]               @ 6
+primary                @ 39
+second_chan            @ 40  (0=none, 1=above, 2=below)
+rssi                   @ 41  (int8_t)
+width_mhz              @ 42  (20, 40, 80, 160)
+authmode               @ 43
 ```
 
-升级 IDF 或板包后，必须重新运行探针并复核 Pascal 绑定。
+Pascal 侧 `c_wifi.pas` 直接使用强类型 `TWaApRecord` 成员访问，不再硬编码 IDF 内部字段偏移。
 
 ### 6.2 链接闭包
 
@@ -267,7 +268,6 @@ esptool --chip esp32s31 --no-stub --port /dev/serial/by-id/<mosaico-port> \
 
 当前未完成：
 
-- `width_mhz` 暂统一为 20，尚未映射 `wifi_bandwidth_t`。
 - 历史视图仍只绘制最强 AP，尚未提供多 AP 选择或切换。
 - 尚未接入 2.4/5/6 GHz 波段切换。
 - 尚未接入点击信道后聚焦虚线。

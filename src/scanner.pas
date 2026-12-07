@@ -58,10 +58,9 @@ const
   WORKER_STACK = 16 * 1024;
 
 type
-  TRecordArray = array[0..RECORDS_PER_CHUNK - 1] of TApRecordBytes;
+  TRecordArray = array[0..RECORDS_PER_CHUNK - 1] of TWaApRecord;
 
 var
-  scan_cfg: TWifiScanCfgBytes;
   run_enabled: byte = 0;
 
 procedure wa_util_init; cdecl; external;
@@ -124,8 +123,7 @@ var
   err: esp_err_t;
   num: word;
   recs: ^TRecordArray;
-  i: integer;
-  bssid: TBssid;
+  i, n20, n40: integer;
   now_ms: longword;
   t0: longword;   { this scan's start: the seen/not-seen boundary }
 begin
@@ -133,7 +131,7 @@ begin
   t0 := longword(esp_timer_get_time div 1000);
   try
     num := 0;
-    err := esp_wifi_scan_start(@scan_cfg, 1);
+    err := wa_wifi_scan_start_all;
     if err <> ESP_OK then
     begin
       writeln(TAGmsg, ': W scan_start failed: ', err);
@@ -149,18 +147,29 @@ begin
     end;
     if num > RECORDS_PER_CHUNK then
       num := RECORDS_PER_CHUNK;
-    esp_wifi_scan_get_ap_records(@num, PApRecordBytes(recs));
+    err := wa_wifi_scan_get_ap_records(@num, @recs^[0]);
+    if err <> ESP_OK then
+    begin
+      writeln(TAGmsg, ': W scan_get_ap_records failed: ', err);
+      exit;
+    end;
     now_ms := longword(esp_timer_get_time div 1000);
+    n20 := 0;
+    n40 := 0;
     for i := 0 to num - 1 do
     begin
-      if RecRssi(PApRecordBytes(recs) + i) < -80 then
+      if recs^[i].rssi < -80 then
         continue;
-      RecBssid(PApRecordBytes(recs) + i, bssid);
-      APStoreAdd(bssid, RecSsid(PApRecordBytes(recs) + i),
-        RecPrimary(PApRecordBytes(recs) + i),
-        RecRssi(PApRecordBytes(recs) + i), now_ms);
+      if recs^[i].width_mhz >= 40 then
+        Inc(n40)
+      else
+        Inc(n20);
+      APStoreAdd(recs^[i].bssid, ApRecordSsid(recs^[i]),
+        recs^[i].primary, recs^[i].second_chan, recs^[i].width_mhz,
+        recs^[i].rssi, now_ms);
     end;
-    writeln(TAGmsg, ': I scan: ', num, ' APs (store ', APStoreCount, ')');
+    writeln(TAGmsg, ': I scan: ', num, ' APs (20M:', n20, ' 40M:', n40,
+      ', store ', APStoreCount, ')');
   finally
     FreeMem(recs);
     APStoreSweepMisses(t0);   { every cycle: reset/increment misses, evict at 2 }
@@ -286,7 +295,6 @@ begin
   end;
 
   wa_util_init;
-  ScanCfgDefault(scan_cfg);
   writeln(TAGmsg, ': I scanner ready (all 2.4G channels, country CN)');
   Result := true;
 end;

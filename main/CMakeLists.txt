@@ -44,7 +44,7 @@ if(NOT IS_DIRECTORY "${WA_BOARD_DIR}")
 endif()
 
 add_custom_target(pas
-  COMMAND bash -c "cd ${CMAKE_SOURCE_DIR} && ESP32_SDK_PROJECT=${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/esp-units.pas/scripts/build.sh src/wifi_analyzer.pas --soc ${wa_soc} -O2 -Fu${WA_BOARD_DIR} --c src/wifi_cfg_shim.c --lib espressif__bq27220 --lib espressif__button --lib espressif__esp_video --lib espressif__esp_cam_sensor --lib espressif__esp_codec_dev --lib esp_driver_i2s --lib esp_driver_cam --lib esp_hal_i2s --lib esp_hal_cam --lib espressif__esp_sccb_intf --lib waveshare__esp_lcd_touch_cst9217 --lib espressif__esp_lcd_co5300 --lib esp_lcd --lib esp_driver_i2c --lib esp_hal_i2c --lib esp_driver_spi --lib espressif__esp_lcd_touch --lib espressif__i2c_bus --lib esp_driver_ledc --lib esp_hal_ledc --lib esp_pm"
+  COMMAND bash -c "cd ${CMAKE_SOURCE_DIR} && ESP32_SDK_PROJECT=${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/esp-units.pas/scripts/build.sh src/wifi_analyzer.pas --soc ${wa_soc} -O2 -Fu${WA_BOARD_DIR} --c src/wifi_cfg_shim.c --lib espressif__bq27220 --lib espressif__button --lib espressif__esp_video --lib espressif__esp_cam_sensor --lib espressif__esp_codec_dev --lib esp_driver_i2s --lib esp_driver_cam --lib esp_hal_i2s --lib esp_hal_cam --lib espressif__esp_sccb_intf --lib espressif__esp_lcd_touch_cst9220 --lib espressif__esp_lcd_co5300 --lib esp_lcd --lib esp_driver_i2c --lib esp_hal_i2c --lib esp_driver_spi --lib espressif__esp_lcd_touch --lib espressif__i2c_bus --lib esp_driver_ledc --lib esp_hal_ledc --lib esp_pm"
   COMMAND ${python} "$ENV{IDF_PATH}/components/partition_table/check_sizes.py"
           --offset ${CONFIG_PARTITION_TABLE_OFFSET} partition --type app --subtype factory
           ${CMAKE_BINARY_DIR}/partition_table/partition-table.bin
