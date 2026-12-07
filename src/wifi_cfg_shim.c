@@ -38,23 +38,12 @@
 #include "freertos/semphr.h"
 #include "esp_board_manager.h"
 
-static void wa_console_flush_task(void *arg)
+/* Line-buffer stdout with a small static buffer so each writeln/ESP_LOG
+ * flushes once on '\n' with zero periodic polling task or per-char USB flush. */
+void wa_console_init(void)
 {
-    (void)arg;
-    while (true) {
-        (void)fflush(stdout);
-        vTaskDelay(pdMS_TO_TICKS(250));
-    }
-}
-
-void wa_console_flush_start(void)
-{
-    static bool started;
-    if (!started) {
-        started = true;
-        (void)xTaskCreate(wa_console_flush_task, "wa_flush",
-                          2048, NULL, 1, NULL);
-    }
+    static char s_stdout_buf[128];
+    (void)setvbuf(stdout, s_stdout_buf, _IOLBF, sizeof(s_stdout_buf));
 }
 
 int32_t wa_round_s(float v)
