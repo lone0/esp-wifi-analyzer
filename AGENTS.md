@@ -2,6 +2,16 @@
 
 > 本文件由执行任务的 Agent 维护。它记录可复用的工作经验、当前状态和后续接手注意事项；稳定的产品需求与架构约束写在 `DESIGN.md`。
 
+## 文档优先级（最高规则）
+
+- `DESIGN.md` 是本项目的最高指导。实现阶段只能**根据 `DESIGN.md` 修改代码**。
+- **不得**根据代码、现状或任何其他因素自作主张修改 `DESIGN.md`。`DESIGN.md` 只在项目负责人明确要求更新设计时才修改，并在其第 10 节“变更记录”留下条目。
+- 代码与 `DESIGN.md` 冲突时：停下并向项目负责人报告，按其决定执行。既不自行改文档，也不悄悄按代码现状实现。
+- 发现 `DESIGN.md` 有错、过时或自相矛盾：只在报告里指出，等项目负责人发话再改。
+- 硬件或工具链迫使方案变化时同样先报告；经负责人决定后再改代码和 `DESIGN.md`，原因和验证结果记在本文件。
+- `DESIGN.md` 分层：第 2 节只放负责人提出的需求。讨论需求时为解决某个问题而提出的解法不是需求，放第 4 节设计，变更记录里写“来源”而不是“需求补充”。例：“取消过滤”按钮和“从扫描到的数据中点选”都是解法。
+- 执行记录、验证结果和踩坑写本文件，不写进 `DESIGN.md`。
+
 ## 维护规则
 
 - 开始任务前先阅读本文件，再阅读与任务相关的 `DESIGN.md` 和源码。
@@ -14,6 +24,8 @@
 
 ## 当前状态
 
+- 2026-12-08：AP 过滤功能的设计已完成，写在 `DESIGN.md`（4.4 的过滤视图、过滤维度、数据结构、下拉菜单与二选一，第 8 节决策，第 10 节变更记录）。**只有设计，没有实现**：没有新增代码，没有构建，没有上板。实现前先读 `DESIGN.md` 的 4.4 和本文件开头的“文档优先级”一节。
+- 2026-12-09：审计了 `wifi_cfg_shim.c` 的构成，决定和依据在 `DESIGN.md` 第 10 节“shim 的构成审计与颜色函数的去向”。要点：WiFi 部分不动；手势识别器和触摸指示点留在 C 视为驱动；总线仲裁维持现状；`wa_util_band_rgb` 要改成 Pascal，与过滤功能一起做；显示事件回调留在 C，视为驱动。同样只有设计，没有改代码。
 - 已将原 `README.md` 拆分为：
   - `DESIGN.md`：目的、交付规格、实现原理、模块、ABI/链接、构建烧录和后续范围。
   - `AGENTS.md`：本交接记录。
@@ -28,7 +40,7 @@
 - Pascal 构建目标是 `idf.py --preview pas`，输出位于 `src/wifi_analyzer.elf` 和 `src/wifi_analyzer.bin`。
 - IDF 默认 `SINGLE_APP_LARGE` 分区不足；必须使用 `partitions.csv` 的 4 MiB factory 分区。
 - Mosaico 烧录必须使用 `esptool --no-stub`，并分段写入 partition table 和应用镜像。
-- `c_wifi.pas` 的 WiFi C ABI 常量来自编译探针，不应直接凭经验修改。
+- `c_wifi.pas` 不含结构体尺寸或偏移常量。IDF 版本相关的结构体（`wifi_ap_record_t`、`wifi_scan_config_t` 等）在 `wifi_cfg_shim.c` 里按本工程的 IDF 头文件转换成固定布局的 `wa_ap_record_t`，见 `DESIGN.md` 6.1。
 - `apstore.pas` 负责并发保护和 revision；UI 应读取快照，不应绕过注册表访问扫描任务的可变数据。
 - `appui.pas` 通过 revision 门控全量重绘，扫描任务不应直接调用 UI 绘制。
 - UI 响应优先级高于扫描和建模：有输入时立即恢复 UI 处理，空闲时才让后台任务占用更多执行机会。
@@ -73,12 +85,12 @@
 2. **复制核心源码**：复制 UI、WiFi 扫描、AP 建模和图表相关 Pascal/C 源码；不要复制 Mosaico 专用的端口、分区和板级初始化假设。
 3. **建立适配层**：实现显示帧缓冲、LVGL display、触摸事件、WiFi 扫描、计时器、线程和 NVS 所需接口。
 4. **更新 ESP-IDF 集成**：把所需组件加入目标工程的 `CMakeLists.txt`/component manifest，确认 include 路径、链接归档、生成代码和芯片 target 一致。
-5. **重新生成 ABI 探针**：使用目标工程的 `compile_commands.json` 编译 `sizeof/offsetof` 探针，重新检查 `wifi_ap_record_t`、扫描配置和其他 C/Pascal 边界。
+5. **复核 C/Pascal 边界**：结构体转换层 `wifi_cfg_shim.c` 用的是目标工程自己的 IDF 头文件，换 IDF 或板包后重新编译，确认 `_Static_assert(sizeof(wa_ap_record_t) == 44)` 通过。不在 Pascal 里手写偏移。
 6. **适配显示和输入参数**：根据目标屏幕尺寸、旋转方向、像素格式和触摸坐标调整 UI 适配层；不要把这些值硬编码进 WiFi 扫描模块。
 7. **验证调度纪律**：确认输入事件可立即唤醒 UI，扫描/建模可暂停和让步，且 UI 关键路径不执行 WiFi 或文件系统阻塞操作。
 8. **先构建再上板**：先完成 `idf.py build` 和 Pascal 目标构建，再根据目标工程的分区表和下载方式烧录；不要直接复用 Mosaico 的端口或分区命令。
 
-迁移完成后，应在本文件追加目标硬件、替换的适配文件、ABI 探针结果、构建命令和真机验证结果。
+迁移完成后，应在本文件追加目标硬件、替换的适配文件、C/Pascal 边界复核结果、构建命令和真机验证结果。
 
 ## 本次验证记录
 
@@ -96,9 +108,11 @@
   - 主机单元测试：使用 macOS `fpc` 编译运行临时测试验证 `apstore` 透传 `second_chan`/`width_mhz` 与 `chartsmodel` 40 MHz 偏移中心（Above=+2 / Below=-2）、峰顶标签及局部柱条修补（`PASS: apstore + chartsmodel 20/40MHz checks`）。
   - 固件构建与真机验证：`ESP_FPC_ROOT=/Users/zhen_xin/Public/eim/fpc-cross ESP_PYTHON_BIN=/Users/zhen_xin/.espressif/tools/python/v6.1.1/venv/bin esp-units.pas/scripts/build.sh src/wifi_analyzer.pas --soc esp32s31 -O2 -Fuboards/esp_mosaico --c src/wifi_cfg_shim.c ... --lib espressif__esp_lcd_touch_cst9220 ...` 成功生成 `src/wifi_analyzer.elf` 与 `src/wifi_analyzer.bin`；通过 `esptool --chip esp32s31 --no-stub --port /dev/cu.usbmodem113301 write-flash 0x8000 build/partition_table/partition-table.bin 0x10000 src/wifi_analyzer.bin` 烧录到 Mosaico 后，raw-fd 串口日志确认实时扫描稳定运行并区分 20/40 MHz AP（`WIFI-SCAN: I scan: 11 APs (20M:7 40M:3, store 11)`、`13 APs (20M:9 40M:3, store 12)`、`11 APs (20M:8 40M:3, store 12)`，`BAT: soc=100% ... voltage=4199 mV`）。
 
+- 2026-12-08（AP 过滤设计）：只修改了 `DESIGN.md` 和本文件，没有运行编译或烧录。设计里留待实测的三项（状态栏左侧是否放得下、菜单文字是否看得清、面板下沿留白）持久化的两项（NVS 写入造成的点按延迟、闪存写入对扫描和显示的影响），以及菜单内容最多约 400 个对象时的创建和布局耗时，都没有数据。
+
 ## 接手建议
 
 1. 修改功能前先确认是否影响 `DESIGN.md` 中的 ABI、分区、链接闭包或并发约束。
-2. 处理 WiFi 结构体时，重新生成编译探针并同时检查 `sizeof` 与 `offsetof`。
+2. 处理 WiFi 结构体时，改 `wifi_cfg_shim.c` 的转换层并保持其中的 `_Static_assert` 通过（见 `DESIGN.md` 6.1）。
 3. 处理 UI 性能时，优先使用 revision 门控和快照，不要把扫描或全量绘制移入 UI tick。
 4. 实现“当前范围与后续方向”中的功能时，补充对应的源码测试或真机验证，并在此文件追加结果。
