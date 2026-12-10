@@ -87,7 +87,7 @@
 4. **更新 ESP-IDF 集成**：把所需组件加入目标工程的 `CMakeLists.txt`/component manifest，确认 include 路径、链接归档、生成代码和芯片 target 一致。
 5. **复核 C/Pascal 边界**：结构体转换层 `wifi_cfg_shim.c` 用的是目标工程自己的 IDF 头文件，换 IDF 或板包后重新编译，确认 `_Static_assert(sizeof(wa_ap_record_t) == 44)` 通过。不在 Pascal 里手写偏移。
 6. **适配显示和输入参数**：根据目标屏幕尺寸、旋转方向、像素格式和触摸坐标调整 UI 适配层；不要把这些值硬编码进 WiFi 扫描模块。
-7. **验证调度纪律**：确认输入事件可立即唤醒 UI，扫描/建模可暂停和让步，且 UI 关键路径不执行 WiFi 或文件系统阻塞操作。
+7. **验证调度纪律**：确认输入事件可立即唤醒 UI，扫描/建模可暂停和让步，且 UI 关键路径不执行 WiFi 或周期性/自动存储阻塞操作（仅允许用户主动提交或清除过滤条件时的同步 NVS 写入，且先于重绘触发，见 `DESIGN.md` 4.4）。
 8. **先构建再上板**：先完成 `idf.py build` 和 Pascal 目标构建，再根据目标工程的分区表和下载方式烧录；不要直接复用 Mosaico 的端口或分区命令。
 
 迁移完成后，应在本文件追加目标硬件、替换的适配文件、C/Pascal 边界复核结果、构建命令和真机验证结果。
@@ -109,6 +109,9 @@
   - 固件构建与真机验证：`ESP_FPC_ROOT=/Users/zhen_xin/Public/eim/fpc-cross ESP_PYTHON_BIN=/Users/zhen_xin/.espressif/tools/python/v6.1.1/venv/bin esp-units.pas/scripts/build.sh src/wifi_analyzer.pas --soc esp32s31 -O2 -Fuboards/esp_mosaico --c src/wifi_cfg_shim.c ... --lib espressif__esp_lcd_touch_cst9220 ...` 成功生成 `src/wifi_analyzer.elf` 与 `src/wifi_analyzer.bin`；通过 `esptool --chip esp32s31 --no-stub --port /dev/cu.usbmodem113301 write-flash 0x8000 build/partition_table/partition-table.bin 0x10000 src/wifi_analyzer.bin` 烧录到 Mosaico 后，raw-fd 串口日志确认实时扫描稳定运行并区分 20/40 MHz AP（`WIFI-SCAN: I scan: 11 APs (20M:7 40M:3, store 11)`、`13 APs (20M:9 40M:3, store 12)`、`11 APs (20M:8 40M:3, store 12)`，`BAT: soc=100% ... voltage=4199 mV`）。
 
 - 2026-12-08（AP 过滤设计）：只修改了 `DESIGN.md` 和本文件，没有运行编译或烧录。设计里留待实测的三项（状态栏左侧是否放得下、菜单文字是否看得清、面板下沿留白）持久化的两项（NVS 写入造成的点按延迟、闪存写入对扫描和显示的影响），以及菜单内容最多约 400 个对象时的创建和布局耗时，都没有数据。
+- 2026-12-10（设计复审 A–I 与 MSPI 互斥实测清理）：
+  - 在 Mosaico（ESP-IDF 6.1.1，`/dev/cu.usbmodem113301`）执行无 `s_mspi_sem` / 无 `WalkActive` 门控压力测试：500 ms 连续混杂驻留（`MGMT|DATA|CTRL`）与每 tick 全量 480×440 PSRAM 重绘 + CO5300 QSPI `psram_dma_direct` 冲刷全程重叠，实测 200 帧（92 帧 `WalkActive=1` 前后真重叠、556+ 混杂 RX 回调）零挂死、零错误、零复位。
+  - 依据实测从 `src/wifi_cfg_shim.c`、`src/appui.pas`、`src/scanner.pas` 移除 `s_mspi_sem`、`s_abort_sem`、`wa_ui_bus_acquire`、`wa_wait_disp_flush_done`、`wa_disp_event_cb`、`wa_indev_event_cb`、`lv_display_private.h`、`WalkActive` 以及死代码 `wa_util_sweep_once`、`wa_motor_init`/`wa_motor_buzz`，改为单向无锁 WiFi 退让（`wa_ui_is_active` + `WaitUiBackoff(1500)`），重新构建零警告并刷机验证。
 
 ## 接手建议
 
