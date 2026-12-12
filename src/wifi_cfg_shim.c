@@ -20,9 +20,10 @@
  *    device and remains visible briefly after release.
  *
  * 4) Channel utilization meter: promiscuous dwell per 2.4 GHz channel,
- *    airtime accumulation, per-mille store with TTL, and
- *    wa_util_band_rgb (C util_band_color / HSV). LVGL adapter is paused
- *    for each dwell so paint cannot overlap RX on Mosaico MSPI. */
+ *    airtime accumulation, and per-mille store with TTL. On ESP32-S31
+ *    (IDF 6.1.1) promiscuous RX (internal SRAM DMA) runs concurrently with
+ *    LVGL PSRAM paints and CO5300 QSPI DMA; UI triggers one-way task-notify
+ *    dwell abort + WiFi backoff without blocking the UI thread. */
 #include <stdlib.h>
 #include <string.h>
 #include "esp_wifi.h"
@@ -31,12 +32,23 @@
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
 #include "lvgl.h"
-#include "src/display/lv_display_private.h"
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "esp_heap_caps.h"
+#include "nvs.h"
 #include "esp_board_manager.h"
+
+_Static_assert(sizeof(nvs_handle_t) == 4 && NVS_READONLY == 0 &&
+               NVS_READWRITE == 1 && ESP_ERR_NVS_NOT_FOUND == 0x1102,
+               "c_nvs.pas constants must match IDF nvs.h");
+
+_Static_assert(LV_LAYOUT_FLEX == 1 && LV_FLEX_FLOW_ROW == 0x00 &&
+               LV_FLEX_FLOW_COLUMN == 0x01 && LV_FLEX_FLOW_ROW_WRAP == 0x04 &&
+               LV_FLEX_ALIGN_START == 0 && LV_FLEX_ALIGN_CENTER == 2 &&
+               LV_FLEX_ALIGN_SPACE_BETWEEN == 5 && LV_SIZE_CONTENT == 0x3FFFFFFF,
+               "uiflex.pas flex constants must match LVGL headers");
 
 /* Line-buffer stdout with a small static buffer so each writeln/ESP_LOG
  * flushes once on '\n' with zero periodic polling task or per-char USB flush. */
@@ -142,102 +154,23 @@ static lv_obj_t *wa_touch_dot;
 static uint32_t wa_touch_last;
 static bool wa_touch_seen;
 
-/* --- UI-First Preemptive MSPI / Sniffer Exclusivity ---
- * Instead of pausing LVGL during channel dwells, LVGL runs continuously
- * and preempts any in-progress promiscuous dwell as soon as touch or
- * display invalidation/refresh occurs. */
-static SemaphoreHandle_t s_mspi_sem;
-static SemaphoreHandle_t s_abort_sem;
-static volatile int s_ui_want_bus;
-static bool s_ui_has_bus;
+/* One-way lock-free UI activity hint + task notification for WiFi backoff:
+ * UI only writes a monotonic deadline on touch and fires xTaskNotifyGive
+ * if a promiscuous dwell is in flight (strictly fire-and-forget, never
+ * blocks). WiFi scanner aborts in-flight dwells and yields before starting
+ * new scans/dwells while the user is interacting. */
+#define WA_UI_BACKOFF_HOLD_MS 250u
+static volatile uint32_t s_ui_active_until_ms;
+static TaskHandle_t volatile s_dwell_task;
 
-void wa_ui_bus_acquire(void)
+int wa_ui_is_active(void)
 {
-    s_ui_want_bus = 1;
-    __sync_synchronize();
-    if (!s_ui_has_bus) {
-        if (s_abort_sem != NULL) {
-            xSemaphoreGive(s_abort_sem);
-        }
-        if (s_mspi_sem != NULL) {
-            xSemaphoreTake(s_mspi_sem, portMAX_DELAY);
-        }
-        s_ui_has_bus = true;
+    uint32_t until = s_ui_active_until_ms;
+    if (until == 0) {
+        return 0;
     }
-}
-
-static void wa_ui_bus_release_if_idle(lv_display_t *disp)
-{
-    if (!s_ui_has_bus) {
-        return;
-    }
-    if (wa_touch_indev != NULL &&
-        lv_indev_get_state(wa_touch_indev) == LV_INDEV_STATE_PRESSED) {
-        return;
-    }
-    if (disp == NULL) {
-        disp = lv_display_get_default();
-    }
-    if (disp != NULL &&
-        (disp->inv_p > 0 || disp->rendering_in_progress || disp->flushing)) {
-        return;
-    }
-    s_ui_has_bus = false;
-    s_ui_want_bus = 0;
-    __sync_synchronize();
-    if (s_mspi_sem != NULL) {
-        xSemaphoreGive(s_mspi_sem);
-    }
-}
-
-void wa_ui_wait_idle(int timeout_ms)
-{
-    int waited = 0;
-    while (s_ui_want_bus && waited < timeout_ms) {
-        vTaskDelay(pdMS_TO_TICKS(5));
-        waited += 5;
-    }
-}
-
-static void wa_wait_disp_flush_done(lv_display_t *disp)
-{
-    if (disp == NULL || !disp->flushing) {
-        return;
-    }
-    int64_t t0 = esp_timer_get_time();
-    while (disp->flushing) {
-        int64_t elapsed_us = esp_timer_get_time() - t0;
-        if (elapsed_us < 1500) {
-            taskYIELD();
-        } else if (elapsed_us < 50000) {
-            vTaskDelay(1);
-        } else {
-            ESP_LOGW("wa-ui", "flush wait timeout (>50 ms)");
-            break;
-        }
-    }
-}
-
-/* --- UI-first bus hooks on the LVGL display pipeline ---
- * Any invalidation or refresh start takes the MSPI bus away from the
- * sniffer; the bus goes back once the refresh finished and its flush
- * drained. */
-static void wa_disp_event_cb(lv_event_t *e)
-{
-    switch (lv_event_get_code(e)) {
-    case LV_EVENT_INVALIDATE_AREA:
-    case LV_EVENT_REFR_START:
-        wa_ui_bus_acquire();
-        break;
-    case LV_EVENT_REFR_READY: {
-        lv_display_t *disp = (lv_display_t *)lv_event_get_target(e);
-        wa_wait_disp_flush_done(disp);
-        wa_ui_bus_release_if_idle(disp);
-        break;
-    }
-    default:
-        break;
-    }
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    return ((int32_t)(until - now_ms) > 0) ? 1 : 0;
 }
 
 static void wa_co5300_rounder_cb(lv_area_t *area, void *user_data)
@@ -275,6 +208,8 @@ enum {
 typedef void (*wa_gesture_cb_t)(int32_t gtype, int32_t x, int32_t y, int32_t dx, int32_t dy);
 
 static lv_obj_t *s_gesture_obj;
+static lv_obj_t *s_shade_scroll;
+static int32_t s_shade_handle_y = 440;
 static wa_gesture_cb_t s_gesture_cb;
 static int32_t s_g_start_x, s_g_start_y;
 static int32_t s_g_last_x, s_g_last_y;
@@ -282,7 +217,7 @@ static uint32_t s_g_press_ms;
 static bool s_g_was_pressed;
 static bool s_g_dragging;
 static bool s_g_swiped;
-static bool s_g_ignore;
+static bool s_g_can_close;
 static bool s_g_edge_left;
 static bool s_g_edge_right;
 static int32_t s_g_active_view;
@@ -290,10 +225,21 @@ static int32_t s_g_panel_open;
 static uint32_t s_g_last_tap_ms;
 static int32_t s_g_last_tap_x, s_g_last_tap_y;
 
+uint32_t wa_free_internal_sram(void)
+{
+    return (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+}
+
 void wa_gesture_set_state(int32_t active_view, int32_t panel_open)
 {
     s_g_active_view = active_view;
     s_g_panel_open = panel_open;
+}
+
+void wa_gesture_set_shade(lv_obj_t *scroll_obj, int32_t handle_y_min)
+{
+    s_shade_scroll = scroll_obj;
+    s_shade_handle_y = handle_y_min;
 }
 
 static int32_t wa_iabs(int32_t v)
@@ -316,17 +262,19 @@ static void wa_process_touch_gesture(bool pressed, const lv_point_t *pt)
         s_g_press_ms = lv_tick_get();
         s_g_dragging = false;
         s_g_swiped = false;
-        /* Ignore touches that start directly on the top-right CH/HIST buttons,
-         * or inside the open Quick Action panel (so its buttons can be clicked). */
-        s_g_ignore = (pt->y < 44 && pt->x >= 330) ||
-                     (s_g_panel_open != 0 && pt->y >= 44 && pt->y <= 182);
         s_g_edge_left = (pt->x < WA_EDGE_X_MARGIN_PX);
         s_g_edge_right = (pt->x >= 480 - WA_EDGE_X_MARGIN_PX);
+        /* B2: While shade is open, swipe-up dismisses ONLY from the bottom
+         * drag handle pill OR when the scroll area is already at the bottom. */
+        s_g_can_close = (s_g_panel_open != 0) &&
+                        ((pt->y >= s_shade_handle_y) ||
+                         (s_shade_scroll != NULL &&
+                          lv_obj_get_scroll_bottom(s_shade_scroll) <= 2));
         return;
     }
 
     if (pressed && s_g_was_pressed) {
-        if (s_g_ignore || s_g_swiped) {
+        if (s_g_swiped) {
             return;
         }
         int32_t dx = pt->x - s_g_start_x;
@@ -335,6 +283,19 @@ static void wa_process_touch_gesture(bool pressed, const lv_point_t *pt)
         int32_t ady = wa_iabs(dy);
         s_g_last_x = pt->x;
         s_g_last_y = pt->y;
+
+        /* B2 & B3: While shade is open, disable all canvas gestures (edge swipe,
+         * horizontal drag, double tap) and only recognize Android-style swipe-up close. */
+        if (s_g_panel_open != 0) {
+            if (s_g_can_close && dy <= -WA_SWIPE_MIN_DIST_PX &&
+                ady * 10 >= adx * 13) {
+                s_g_swiped = true;
+                s_g_last_tap_ms = 0;
+                lv_indev_wait_release(wa_touch_indev);
+                s_gesture_cb(WA_GESTURE_SWIPE_UP, pt->x, pt->y, dx, dy);
+            }
+            return;
+        }
 
         /* 1) Left-edge swipe right -> switch view immediately */
         if (!s_g_dragging && s_g_edge_left && dx >= WA_SWIPE_MIN_DIST_PX &&
@@ -356,7 +317,7 @@ static void wa_process_touch_gesture(bool pressed, const lv_point_t *pt)
             return;
         }
 
-        /* 3) Top-to-bottom swipe -> open Quick Action pull-down panel */
+        /* 3) Top-to-bottom swipe -> open Android pull-down shade */
         if (!s_g_dragging && s_g_start_y < 180 && dy >= WA_SWIPE_MIN_DIST_PX &&
             ady * 10 >= adx * 13) {
             s_g_swiped = true;
@@ -366,17 +327,7 @@ static void wa_process_touch_gesture(bool pressed, const lv_point_t *pt)
             return;
         }
 
-        /* 4) Bottom-to-top swipe -> close Quick Action pull-down panel */
-        if (!s_g_dragging && dy <= -WA_SWIPE_MIN_DIST_PX &&
-            ady * 10 >= adx * 13) {
-            s_g_swiped = true;
-            s_g_last_tap_ms = 0;
-            lv_indev_wait_release(wa_touch_indev);
-            s_gesture_cb(WA_GESTURE_SWIPE_UP, pt->x, pt->y, dx, dy);
-            return;
-        }
-
-        /* 5) Interior horizontal drag -> scroll channel view */
+        /* 4) Interior horizontal drag -> scroll channel view */
         if (!s_g_edge_left && !s_g_edge_right && s_g_start_y >= 44) {
             if (!s_g_dragging) {
                 if (adx >= WA_DRAG_MIN_DIST_PX && adx * 10 >= ady * 13) {
@@ -394,7 +345,7 @@ static void wa_process_touch_gesture(bool pressed, const lv_point_t *pt)
 
     if (!pressed && s_g_was_pressed) {
         s_g_was_pressed = false;
-        if (s_g_ignore || s_g_swiped) {
+        if (s_g_panel_open != 0 || s_g_swiped) {
             return;
         }
         int32_t dx = s_g_last_x - s_g_start_x;
@@ -430,22 +381,19 @@ static void wa_process_touch_gesture(bool pressed, const lv_point_t *pt)
     }
 }
 
-static void wa_indev_event_cb(lv_event_t *e)
-{
-    lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING ||
-        code == LV_EVENT_SHORT_CLICKED || code == LV_EVENT_CLICKED) {
-        wa_ui_bus_acquire();
-    }
-}
-
 static void wa_touch_tick(lv_timer_t *timer)
 {
     (void)timer;
     lv_point_t p = {0, 0};
     bool pressed = (lv_indev_get_state(wa_touch_indev) == LV_INDEV_STATE_PRESSED);
     if (pressed) {
-        wa_ui_bus_acquire();
+        uint32_t until = (uint32_t)(esp_timer_get_time() / 1000) + WA_UI_BACKOFF_HOLD_MS;
+        s_ui_active_until_ms = until ? until : 1u;
+        __sync_synchronize();
+        TaskHandle_t dwell_h = s_dwell_task;
+        if (dwell_h != NULL) {
+            xTaskNotifyGive(dwell_h);
+        }
         lv_indev_get_point(wa_touch_indev, &p);
         lv_obj_set_pos(wa_touch_dot, p.x - 6, p.y - 6);
         lv_obj_set_hidden(wa_touch_dot, false);
@@ -458,9 +406,6 @@ static void wa_touch_tick(lv_timer_t *timer)
         }
     }
     wa_process_touch_gesture(pressed, &p);
-    if (!pressed) {
-        wa_ui_bus_release_if_idle(NULL);
-    }
 }
 
 bool wa_touch_indicator_start(lv_indev_t *indev)
@@ -489,12 +434,9 @@ bool wa_touch_indicator_start(lv_indev_t *indev)
         return false;
     }
 
-    lv_indev_add_event_cb(indev, wa_indev_event_cb, LV_EVENT_ALL, NULL);
-
     lv_display_t *disp = lv_display_get_default();
     if (disp != NULL) {
         (void)esp_lv_adapter_set_area_rounder_cb(disp, wa_co5300_rounder_cb, NULL);
-        lv_display_add_event_cb(disp, wa_disp_event_cb, LV_EVENT_ALL, NULL);
     }
     return true;
 }
@@ -528,40 +470,13 @@ void wa_operator_delete_array(void *p)
 /* std::nothrow - an empty const object of size 1 */
 const char wa_std_nothrow __asm("_ZSt7nothrow") = 0;
 
-/* --- pure-register vibration motor probe (GPIO8, active high) ---
-   no gpio driver, no vTaskDelay: busy-wait, works from the first
-   Pascal statement. GPIO base 0x20583000 (soc/esp32s31/reg_base.h),
-   ENABLE_W1TS +0x38, OUT_W1TS +0x8, OUT_W1TC +0xC. */
-#define WA_GPIO_BASE 0x20583000UL
-
-void wa_motor_init(void)
-{
-    volatile unsigned int *en_w1ts = (unsigned int *)(WA_GPIO_BASE + 0x38);
-    *en_w1ts = (1u << 8);
-}
-
-void wa_motor_buzz(int n)
-{
-    volatile unsigned int *w1ts = (unsigned int *)(WA_GPIO_BASE + 0x8);
-    volatile unsigned int *w1tc = (unsigned int *)(WA_GPIO_BASE + 0xC);
-    volatile unsigned int i;
-    int k;
-    for (k = 0; k < n; k++) {
-        *w1ts = (1u << 8);
-        for (i = 0; i < 8000000; i++) { }   /* ~90 ms busy */
-        *w1tc = (1u << 8);
-        for (i = 0; i < 24000000; i++) { }  /* ~280 ms gap */
-    }
-}
-
 /* =====================================================================
  * Channel utilization meter (C twin of /mnt/storage/wifi_analyzer
  * util_meter + util_store), adapted for S31 MAC v3 rx_ctrl
  * (esp_wifi_rxctrl_t / cur_bb_format + he_siga*).
  *
  * The RX callback stays entirely in C (WiFi driver task: integer math
- * only). During the sweep the LVGL adapter is paused so PSRAM panel
- * paint/flush cannot overlap promiscuous RX on the Mosaico MSPI path.
+ * only). Promiscuous RX runs concurrently with LVGL PSRAM paints/DMA.
  * ===================================================================== */
 
 static const char *UTIL_TAG = "wa-util";
@@ -585,15 +500,6 @@ void wa_util_init(void)
 {
     if (s_util_mutex == NULL) {
         s_util_mutex = xSemaphoreCreateMutex();
-    }
-    if (s_mspi_sem == NULL) {
-        s_mspi_sem = xSemaphoreCreateBinary();
-        if (s_mspi_sem != NULL) {
-            xSemaphoreGive(s_mspi_sem);
-        }
-    }
-    if (s_abort_sem == NULL) {
-        s_abort_sem = xSemaphoreCreateBinary();
     }
     memset(s_permille, 0, sizeof(s_permille));
     memset(s_last_ms, 0, sizeof(s_last_ms));
@@ -625,21 +531,6 @@ static void util_store_set(uint8_t ch, uint16_t permille, uint32_t now_ms)
 }
 
 /* Pascal UI: 0..1000, or -1 if never probed / TTL expired. */
-/* Exact twin of wifi_analyzer main/ui/channel_view.c util_band_color(). */
-uint32_t wa_util_band_rgb(int permille)
-{
-    if (permille < 0) {
-        permille = 0;
-    }
-    if (permille > 1000) {
-        permille = 1000;
-    }
-    uint16_t h = (uint16_t)(220 - (220 * (unsigned)permille) / 1000);
-    uint8_t v = (uint8_t)(16 + (13 * (unsigned)permille) / 1000);
-    lv_color_t lc = lv_color_hsv_to_rgb(h, 85, v);
-    return ((uint32_t)lc.red << 16) | ((uint32_t)lc.green << 8) | (uint32_t)lc.blue;
-}
-
 int wa_util_channel_pm(int ch)
 {
     if (ch < UTIL_CH_MIN || ch > UTIL_CH_MAX || s_util_mutex == NULL) {
@@ -747,8 +638,7 @@ static void util_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
     g_busy_us += frame_airtime_us(c);
 }
 
-/* Prepare sniffer once; Pascal then calls wa_util_dwell_channel per ch and
- * yields for LVGL paint between dwells (promiscuous is off during yield). */
+/* Prepare sniffer once; Pascal then calls wa_util_dwell_channel per ch. */
 void wa_util_sweep_begin(void)
 {
     const wifi_promiscuous_filter_t filt = {
@@ -760,29 +650,23 @@ void wa_util_sweep_begin(void)
     g_cur_ch = 0;
 }
 
-/* One channel: acquire MSPI exclusivity → abortable promiscuous dwell →
- * sniff off → release MSPI. Returns 1 on completed dwell, 0 if preempted by
- * UI/touch (caller should wait for UI idle and retry ch), or -1 on error. */
+/* One channel: interruptible promiscuous dwell → sniff off → store per-mille.
+ * Returns 1 on completed dwell, 0 if aborted by UI touch (caller backs off
+ * and retries ch), or -1 on error. */
 int wa_util_dwell_channel(int ch)
 {
     if (ch < UTIL_CH_MIN || ch > UTIL_CH_MAX) {
         return -1;
     }
-
-    if (s_ui_want_bus) {
+    if (wa_ui_is_active()) {
         return 0;
     }
-    if (s_mspi_sem != NULL) {
-        xSemaphoreTake(s_mspi_sem, portMAX_DELAY);
-    }
-    if (s_abort_sem != NULL) {
-        xSemaphoreTake(s_abort_sem, 0);
-    }
+
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    s_dwell_task = xTaskGetCurrentTaskHandle();
     __sync_synchronize();
-    if (s_ui_want_bus) {
-        if (s_mspi_sem != NULL) {
-            xSemaphoreGive(s_mspi_sem);
-        }
+    if (wa_ui_is_active()) {
+        s_dwell_task = NULL;
         return 0;
     }
 
@@ -793,33 +677,25 @@ int wa_util_dwell_channel(int ch)
     esp_err_t err = esp_wifi_set_promiscuous(true);
     if (err != ESP_OK) {
         ESP_LOGE(UTIL_TAG, "promiscuous enable ch%d: %s", ch, esp_err_to_name(err));
+        s_dwell_task = NULL;
         g_cur_ch = 0;
-        if (s_mspi_sem != NULL) {
-            xSemaphoreGive(s_mspi_sem);
-        }
         return -1;
     }
 
     int64_t t_start = esp_timer_get_time();
-    BaseType_t aborted = pdFALSE;
-    if (s_abort_sem != NULL) {
-        aborted = xSemaphoreTake(s_abort_sem, pdMS_TO_TICKS(UTIL_DWELL_MS));
-    } else {
-        vTaskDelay(pdMS_TO_TICKS(UTIL_DWELL_MS));
-    }
+    uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(UTIL_DWELL_MS));
+    s_dwell_task = NULL;
+    __sync_synchronize();
+
     int64_t elapsed_us = esp_timer_get_time() - t_start;
     uint32_t busy = g_busy_us;
 
     g_cur_ch = 0;
     esp_wifi_set_promiscuous(false);
-    /* brief settle so any in-flight RX DMA descriptor drains before PSRAM burst */
-    vTaskDelay(pdMS_TO_TICKS(2));
 
-    if (aborted == pdTRUE || s_ui_want_bus) {
-        ESP_LOGI(UTIL_TAG, "dwell ch%d preempted by UI after %lld us", ch, (long long)elapsed_us);
-        if (s_mspi_sem != NULL) {
-            xSemaphoreGive(s_mspi_sem);
-        }
+    if (notified > 0 || wa_ui_is_active()) {
+        ESP_LOGI(UTIL_TAG, "dwell ch%d aborted by UI after %u us",
+                 ch, (unsigned)elapsed_us);
         return 0;
     }
 
@@ -828,10 +704,6 @@ int wa_util_dwell_channel(int ch)
     }
     uint16_t permille = (uint16_t)(busy * 1000u / (UTIL_DWELL_MS * 1000u));
     util_store_set((uint8_t)ch, permille, (uint32_t)(esp_timer_get_time() / 1000));
-
-    if (s_mspi_sem != NULL) {
-        xSemaphoreGive(s_mspi_sem);
-    }
     return 1;
 }
 
@@ -849,15 +721,4 @@ void wa_util_sweep_end(void)
              wa_util_channel_pm(7), wa_util_channel_pm(8), wa_util_channel_pm(9),
              wa_util_channel_pm(10), wa_util_channel_pm(11), wa_util_channel_pm(12),
              wa_util_channel_pm(13));
-}
-
-/* Back-compat single-shot (unused by Pascal now). */
-void wa_util_sweep_once(void)
-{
-    wa_util_sweep_begin();
-    for (uint8_t ch = UTIL_CH_MIN; ch <= UTIL_CH_MAX; ++ch) {
-        wa_util_dwell_channel(ch);
-        vTaskDelay(pdMS_TO_TICKS(120));
-    }
-    wa_util_sweep_end();
 }

@@ -39,6 +39,7 @@ uses
   esp_task,         { vTaskDelay for the parking loop }
   scanner,          { the scan task }
   apstore,          { AP registry (scanner <-> UI) }
+  filterstore,      { NVS filter persistence (loads before ScannerStart) }
   appui;            { status bar + canvas + view chrome }
 
 const
@@ -80,6 +81,7 @@ begin
   writeln(TAGmsg, ': I initializing WiFi');
   if not ScannerInit then
     exit;
+  FilterStoreLoad;  { after ScannerInit (NVS init), before ScannerStart }
   esp_register_shutdown_handler(TShutdownHandler(@WaWifiShutdown));
   writeln(TAGmsg, ': I shutdown hook registered (esp_wifi_stop)');
   writeln(TAGmsg, ': I preparing scanner thread');

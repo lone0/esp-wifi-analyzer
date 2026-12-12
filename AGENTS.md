@@ -112,6 +112,13 @@
 - 2026-12-10（设计复审 A–I 与 MSPI 互斥实测清理）：
   - 在 Mosaico（ESP-IDF 6.1.1，`/dev/cu.usbmodem113301`）执行无 `s_mspi_sem` / 无 `WalkActive` 门控压力测试：500 ms 连续混杂驻留（`MGMT|DATA|CTRL`）与每 tick 全量 480×440 PSRAM 重绘 + CO5300 QSPI `psram_dma_direct` 冲刷全程重叠，实测 200 帧（92 帧 `WalkActive=1` 前后真重叠、556+ 混杂 RX 回调）零挂死、零错误、零复位。
   - 依据实测从 `src/wifi_cfg_shim.c`、`src/appui.pas`、`src/scanner.pas` 移除 `s_mspi_sem`、`s_abort_sem`、`wa_ui_bus_acquire`、`wa_wait_disp_flush_done`、`wa_disp_event_cb`、`wa_indev_event_cb`、`lv_display_private.h`、`WalkActive` 以及死代码 `wa_util_sweep_once`、`wa_motor_init`/`wa_motor_buzz`，改为单向无锁 WiFi 退让（`wa_ui_is_active` + `WaitUiBackoff(1500)`），重新构建零警告并刷机验证。
+- 2026-12-12/13（Tasks 1–7 实现与真机验证）：
+  - **Task 1（单向任务通知中断驻留）：** `src/wifi_cfg_shim.c` 增加 `s_dwell_task` + `xTaskNotifyGive` / `ulTaskNotifyTake`，`src/scanner.pas` 在 `dwell_res = 0` 时退让并重试同信道。Mosaico 真机实测触摸即中断在飞驻留（`dwell ch5 aborted by UI after 68911 us`、`ch6 after 70754 us`、`ch12 after 28745 us`），空闲 13 信道巡走全部正常完成。
+  - **Task 2（`wa_util_band_rgb` 迁入纯整数 Pascal）：** `chartsmodel.UtilBandRgb` 替代 C 版 `wa_util_band_rgb`；主机差分测试验证 `0..1000` 及越界共 1005 项与 LVGL `lv_color_hsv_to_rgb` 逐位完全一致（`PASS: UtilBandRgb bit-exact match across 1005 inputs`）。
+  - **Task 3（APStore 过滤视图与着色）：** `src/apstore.pas` 新增 `TRssiFloor`/`TApFilter`、深拷贝 `APStoreSetFilter`/`APStoreGetFilter`、原子返回 `total_count` 的 `APStoreCopySorted`、未过滤的 `APStoreCopyAll` 及视图内前三名着色；主机单元测试全通过（含隐藏 SSID `""` 隔离、互斥/上限不变式、槽位保留与淘汰回收）。
+  - **Task 4（NVS 持久化）：** 新增 `src/c_nvs.pas` 与 `src/filterstore.pas`（v1 小端二进制编解码 + 严格校验），`src/wifi_cfg_shim.c` 新增 `nvs.h` 编译期 `_Static_assert`，`src/wifi_analyzer.pas` 在 `ScannerInit` 后、`ScannerStart` 前调用 `FilterStoreLoad`；主机编解码与损坏回退测试全通过。
+  - **Task 5–7（LVGL flex 布局、纯展示状态栏与全屏 Android 下拉遮罩）：** 新增 `src/uiflex.pas` 并在 `src/wifi_cfg_shim.c` 加 LVGL flex 枚举 `_Static_assert`；`src/appui.pas` 实现三段 flex 状态栏、空视图提示（`0 AP • Filtered`，适配 `montserrat_14` 字库）、全屏（`0..480`）可滚动下拉遮罩（顶部状态头 + `[✕]` 清空、快捷操作、信号底线、Network Name/MAC Address 二选一卡片、每行 ≤3 对象的轻量候选列表及底部把手），并在 `wifi_cfg_shim.c` 中实现打开遮罩期间禁用画布手势及底部把手/滚底上划关闭。
+  - **固件构建与 Mosaico 实测数据：** 交叉编译 `src/wifi_analyzer.bin`（1,899,216 B）零 C 警告、零链接错误；烧录 `/dev/cu.usbmodem11101` 真机运行稳定（18–19 APs，20/40 MHz 与 13 信道占用正常），实测下拉遮罩打开耗时 **22.5 ms**（`rows=7`），内部 SRAM 占用 **6.3 KB**（`159,815 -> 153,519 B`），真机交互手感确认良好。尚待按需补充的专项实测：密集 30 次连续保存触发 NVS 页擦除耗时，以及高密度环境下条目 D（颜色槽饥饿）的长期体感评估。
 
 ## 接手建议
 

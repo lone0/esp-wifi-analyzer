@@ -389,7 +389,8 @@ AP 着色契约：
 | `src/c_wifi.pas` | ESP-IDF WiFi 扫描 API、NVS、esp_timer 以及 C 数据布局绑定。 |
 | `src/wifi_cfg_shim.c` | 薄层：WiFi 扫描原语、3 个 NVS C++ 符号、占用率引擎与测量值、LVGL 驱动胶水（手势识别、触摸指示点、CO5300 区域对齐回调）。构成规则见 4.5。 |
 | `src/scanner.pas` | STA-only 扫描任务和扫描周期控制。 |
-| `src/appui.pas` | LVGL 状态条、触摸反馈、480×436 画布、15 ms revision tick，以及下拉菜单（快捷操作与过滤条件设置）。 |
+| `src/uiflex.pas` | 纯 Pascal 的 LVGL 9.6 flex 布局绑定与语义辅助函数。 |
+| `src/appui.pas` | LVGL 状态条、触摸反馈、480×440 画布、15 ms revision tick，以及全屏 Android 下拉菜单（快捷操作与过滤条件设置）。 |
 | `src/wifi_analyzer.pas` | 创建画布缓冲，初始化 WiFi，启动板级 LVGL、UI 和扫描任务。 |
 | `src/` 适配边界 | 核心 UI/扫描代码与 Mosaico 板级代码分离；迁移到其他设备时优先替换显示、触摸、WiFi 能力和构建集成。 |
 | `main/` | IDF C 锚点，仅用于构建树和组件归档，不进入 Pascal 镜像业务逻辑。 |
@@ -488,9 +489,6 @@ esptool --chip esp32s31 --no-stub --port /dev/serial/by-id/<mosaico-port> \
 - 历史视图仍只绘制最强 AP，尚未提供多 AP 选择或切换。
 - 尚未接入 2.4/5/6 GHz 波段切换。
 - 尚未接入点击信道后聚焦虚线。
-- AP 过滤功能设计已完成（4.4、第 8 节、第 10 节），尚未实现。
-- 单向任务通知中断在飞驻留（`xTaskNotifyGive` / `ulTaskNotifyTake`，见 4.6）设计已完成，待实现（当前代码已移除互斥锁并接入驻留前 `WaitUiBackoff`）。
-- `wa_util_band_rgb`（占用率色带的颜色函数）要从 C 搬到 Pascal 的 `chartsmodel.pas`，与过滤功能一起做，见第 10 节“shim 的构成审计”。
 
 这些事项属于产品输入范围的已知缺口；具体执行进度、验证结果和踩坑记录写入 `AGENTS.md`。
 

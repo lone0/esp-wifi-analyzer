@@ -38,8 +38,19 @@ const
   { RSSI sentinel: never produced by esp_wifi (real RSSI >= -128) }
   AP_RSSI_NONE = -128;
 
+  { Hard upper bound for persisted/active filter key lists (F3) }
+  AP_FILTER_MAX_ITEMS = 64;
+
 type
   TBssid = array[0..5] of byte;
+
+  TRssiFloor = (rfOff, rf50, rf60, rf70);
+
+  TApFilter = record
+    ssids: array of string;
+    bssids: array of TBssid;
+    rssi_floor: TRssiFloor;
+  end;
 
   TAPEntry = record
     bssid: TBssid;
@@ -56,10 +67,18 @@ type
   end;
   TAPEntries = array of TAPEntry;
 
+{ Filter value helpers (deep copy, equality, emptiness, dBm threshold) }
+function APFilterEmpty: TApFilter;
+function APFilterIsActive(const f: TApFilter): boolean;
+procedure APFilterCopy(const src: TApFilter; out dst: TApFilter);
+function APFilterEqual(const a, b: TApFilter): boolean;
+function APRssiFloorDbm(rf: TRssiFloor): integer;
+function APBssidEqual(const a, b: TBssid): boolean;
+
 { create the mutex; call once before any task touches the store }
 procedure APStoreInit;
 
-{ clear all AP entries and history samples, bumping revision }
+{ clear all AP entries and history samples, bumping revision; filter intact }
 procedure APStoreClear;
 
 { record one scan result (fields read from a C wifi_ap_record_t blob by
@@ -70,14 +89,23 @@ procedure APStoreAdd(const bssid: TBssid;
 
 function APStoreCount: integer;
 
-{ monotonic data revision: bumps on every store change; the UI repaints
-  charts only when this differs from the drawn revision (scan cadence
-  ~2 s -> full vector repaints at ~0.5 Hz) }
+{ monotonic data revision: bumps on every store or filter change }
 function APStoreRevision: longword;
 
-{ copy all entries, sorted by latest RSSI (strongest first) - the
-  snapshot the UI paints; returns the number of entries written }
-function APStoreCopySorted(out out_entries: TAPEntries): integer;
+{ read-side filter state (called via filterstore.pas; deep-copied under mutex).
+  Returns False if invariant is violated (both ssids and bssids non-empty, or
+  either list exceeds AP_FILTER_MAX_ITEMS). }
+function APStoreSetFilter(const f: TApFilter): boolean;
+procedure APStoreGetFilter(out f: TApFilter);
+
+{ copy filtered view entries, sorted by latest RSSI (strongest first), and
+  return total APStore entry count atomically under the same mutex (F1) }
+function APStoreCopySorted(out out_entries: TAPEntries;
+  out total_count: integer): integer;
+
+{ copy ALL APStore entries (ignoring filter), sorted strongest-first;
+  used strictly to build pull-down menu candidate lists }
+function APStoreCopyAll(out out_entries: TAPEntries): integer;
 
 { end-of-scan bookkeeping: entries seen by the scan that started at
   scan_started_ms reset their miss count; the rest increment it; two
@@ -85,11 +113,9 @@ function APStoreCopySorted(out out_entries: TAPEntries): integer;
   empty or failed scans included. }
 procedure APStoreSweepMisses(const scan_started_ms: longword);
 
-{ end-of-scan color promotion: walk the RSSI-sorted top 3; uncolored
-  entries claim the lowest free palette slot for their lifetime (the
-  pool may be empty - then nobody promotes this cycle). Runs after
-  APStoreSweepMisses so slots freed by eviction are re-claimable
-  immediately. }
+{ end-of-scan color promotion: walk the RSSI-sorted top 3 within the current
+  filtered view; uncolored entries claim the lowest free palette slot for
+  their lifetime. Hidden colored entries retain their slots until evicted. }
 procedure APStoreAssignColors;
 
 { newest sample of an entry (its sort key) }
@@ -101,8 +127,199 @@ var
   entries: array[0..AP_STORE_MAX_APS - 1] of TAPEntry;
   entry_count: integer = 0;
   color_used: array[0..AP_PALETTE_SLOTS - 1] of boolean;
+  cur_filter: TApFilter;
   revision: longword = 0;
   mutex: pointer;
+
+function APBssidEqual(const a, b: TBssid): boolean;
+begin
+  Result := (a[0] = b[0]) and (a[1] = b[1]) and (a[2] = b[2]) and
+            (a[3] = b[3]) and (a[4] = b[4]) and (a[5] = b[5]);
+end;
+
+function APFilterEmpty: TApFilter;
+begin
+  Result.ssids := nil;
+  Result.bssids := nil;
+  Result.rssi_floor := rfOff;
+end;
+
+function APFilterIsActive(const f: TApFilter): boolean;
+begin
+  Result := (Length(f.ssids) > 0) or (Length(f.bssids) > 0) or
+            (f.rssi_floor <> rfOff);
+end;
+
+function APRssiFloorDbm(rf: TRssiFloor): integer;
+begin
+  case rf of
+    rf50: Result := -50;
+    rf60: Result := -60;
+    rf70: Result := -70;
+  else
+    Result := AP_RSSI_NONE;
+  end;
+end;
+
+procedure APFilterCopy(const src: TApFilter; out dst: TApFilter);
+var
+  i: integer;
+begin
+  dst.rssi_floor := src.rssi_floor;
+  SetLength(dst.ssids, Length(src.ssids));
+  for i := 0 to Length(src.ssids) - 1 do
+  begin
+    dst.ssids[i] := Copy(src.ssids[i], 1, Length(src.ssids[i]));
+    UniqueString(dst.ssids[i]);
+  end;
+  SetLength(dst.bssids, Length(src.bssids));
+  for i := 0 to Length(src.bssids) - 1 do
+    dst.bssids[i] := src.bssids[i];
+end;
+
+function APFilterEqual(const a, b: TApFilter): boolean;
+var
+  i, j: integer;
+  found: boolean;
+begin
+  if (a.rssi_floor <> b.rssi_floor) or
+     (Length(a.ssids) <> Length(b.ssids)) or
+     (Length(a.bssids) <> Length(b.bssids)) then
+    exit(False);
+  for i := 0 to Length(a.ssids) - 1 do
+  begin
+    found := False;
+    for j := 0 to Length(b.ssids) - 1 do
+      if a.ssids[i] = b.ssids[j] then
+      begin
+        found := True;
+        break;
+      end;
+    if not found then
+      exit(False);
+  end;
+  for i := 0 to Length(a.bssids) - 1 do
+  begin
+    found := False;
+    for j := 0 to Length(b.bssids) - 1 do
+      if APBssidEqual(a.bssids[i], b.bssids[j]) then
+      begin
+        found := True;
+        break;
+      end;
+    if not found then
+      exit(False);
+  end;
+  Result := True;
+end;
+
+{ Caller holds mutex (or works on a local copy). }
+function EntryMatchesFilter(const e: TAPEntry; const f: TApFilter): boolean;
+var
+  i: integer;
+  matched: boolean;
+begin
+  if (f.rssi_floor <> rfOff) and (APLatestRssi(e) < APRssiFloorDbm(f.rssi_floor)) then
+    exit(False);
+
+  if Length(f.ssids) > 0 then
+  begin
+    matched := False;
+    for i := 0 to Length(f.ssids) - 1 do
+      if e.ssid = f.ssids[i] then
+      begin
+        matched := True;
+        break;
+      end;
+    if not matched then
+      exit(False);
+  end
+  else if Length(f.bssids) > 0 then
+  begin
+    matched := False;
+    for i := 0 to Length(f.bssids) - 1 do
+      if APBssidEqual(e.bssid, f.bssids[i]) then
+      begin
+        matched := True;
+        break;
+      end;
+    if not matched then
+      exit(False);
+  end;
+
+  Result := True;
+end;
+
+{ Deduplicate and validate incoming filter into norm; returns False on violation. }
+function NormalizeFilter(const src: TApFilter; out norm: TApFilter): boolean;
+var
+  i, j: integer;
+  dup: boolean;
+begin
+  norm := APFilterEmpty;
+  if (Length(src.ssids) > 0) and (Length(src.bssids) > 0) then
+    exit(False);
+  if (Length(src.ssids) > AP_FILTER_MAX_ITEMS) or
+     (Length(src.bssids) > AP_FILTER_MAX_ITEMS) then
+    exit(False);
+
+  norm.rssi_floor := src.rssi_floor;
+
+  for i := 0 to Length(src.ssids) - 1 do
+  begin
+    if Length(src.ssids[i]) > 32 then
+      exit(False);
+    dup := False;
+    for j := 0 to Length(norm.ssids) - 1 do
+      if norm.ssids[j] = src.ssids[i] then
+      begin
+        dup := True;
+        break;
+      end;
+    if not dup then
+    begin
+      SetLength(norm.ssids, Length(norm.ssids) + 1);
+      norm.ssids[High(norm.ssids)] := Copy(src.ssids[i], 1, Length(src.ssids[i]));
+      UniqueString(norm.ssids[High(norm.ssids)]);
+    end;
+  end;
+
+  for i := 0 to Length(src.bssids) - 1 do
+  begin
+    dup := False;
+    for j := 0 to Length(norm.bssids) - 1 do
+      if APBssidEqual(norm.bssids[j], src.bssids[i]) then
+      begin
+        dup := True;
+        break;
+      end;
+    if not dup then
+    begin
+      SetLength(norm.bssids, Length(norm.bssids) + 1);
+      norm.bssids[High(norm.bssids)] := src.bssids[i];
+    end;
+  end;
+
+  Result := True;
+end;
+
+procedure SortEntriesStrongest(var arr: TAPEntries; n: integer);
+var
+  i, j: integer;
+  tmp: TAPEntry;
+begin
+  for i := 1 to n - 1 do
+  begin
+    tmp := arr[i];
+    j := i - 1;
+    while (j >= 0) and (APLatestRssi(arr[j]) < APLatestRssi(tmp)) do
+    begin
+      arr[j + 1] := arr[j];
+      Dec(j);
+    end;
+    arr[j + 1] := tmp;
+  end;
+end;
 
 { Caller holds the store mutex. }
 procedure RebuildColorUsage;
@@ -122,6 +339,7 @@ begin
     RunError(203);
   entry_count := 0;
   FillChar(color_used, SizeOf(color_used), 0);
+  cur_filter := APFilterEmpty;
   revision := 0;
 end;
 
@@ -274,6 +492,35 @@ begin
   end;
 end;
 
+function APStoreSetFilter(const f: TApFilter): boolean;
+var
+  norm: TApFilter;
+begin
+  if not NormalizeFilter(f, norm) then
+    exit(False);
+  xSemaphoreTake(mutex, $FFFFFFFF);
+  try
+    if not APFilterEqual(cur_filter, norm) then
+    begin
+      APFilterCopy(norm, cur_filter);
+      Inc(revision);
+    end;
+    Result := True;
+  finally
+    xSemaphoreGive(mutex);
+  end;
+end;
+
+procedure APStoreGetFilter(out f: TApFilter);
+begin
+  xSemaphoreTake(mutex, $FFFFFFFF);
+  try
+    APFilterCopy(cur_filter, f);
+  finally
+    xSemaphoreGive(mutex);
+  end;
+end;
+
 procedure APStoreAssignColors;
 var
   order: array[0..AP_STORE_MAX_APS - 1] of integer;
@@ -281,11 +528,14 @@ var
 begin
   xSemaphoreTake(mutex, $FFFFFFFF);
   try
-    n := entry_count;
-    for i := 0 to n - 1 do
-      order[i] := i;
-    { insertion sort by latest RSSI, strongest first (same comparator
-      as APStoreCopySorted) }
+    n := 0;
+    for i := 0 to entry_count - 1 do
+      if EntryMatchesFilter(entries[i], cur_filter) then
+      begin
+        order[n] := i;
+        Inc(n);
+      end;
+    { insertion sort view entries by latest RSSI, strongest first }
     for i := 1 to n - 1 do
     begin
       t := order[i];
@@ -324,10 +574,33 @@ begin
   end;
 end;
 
-function APStoreCopySorted(out out_entries: TAPEntries): integer;
+function APStoreCopySorted(out out_entries: TAPEntries;
+  out total_count: integer): integer;
 var
-  i, j, n: integer;
-  tmp: TAPEntry;
+  i, n: integer;
+begin
+  xSemaphoreTake(mutex, $FFFFFFFF);
+  try
+    total_count := entry_count;
+    SetLength(out_entries, entry_count);
+    n := 0;
+    for i := 0 to entry_count - 1 do
+      if EntryMatchesFilter(entries[i], cur_filter) then
+      begin
+        out_entries[n] := entries[i];
+        Inc(n);
+      end;
+  finally
+    xSemaphoreGive(mutex);
+  end;
+  SetLength(out_entries, n);
+  SortEntriesStrongest(out_entries, n);
+  Result := n;
+end;
+
+function APStoreCopyAll(out out_entries: TAPEntries): integer;
+var
+  i, n: integer;
 begin
   xSemaphoreTake(mutex, $FFFFFFFF);
   try
@@ -338,18 +611,7 @@ begin
   finally
     xSemaphoreGive(mutex);
   end;
-  { insertion sort, strongest first - a 64-entry sort every scan cycle }
-  for i := 1 to n - 1 do
-  begin
-    tmp := out_entries[i];
-    j := i - 1;
-    while (j >= 0) and (APLatestRssi(out_entries[j]) < APLatestRssi(tmp)) do
-    begin
-      out_entries[j + 1] := out_entries[j];
-      Dec(j);
-    end;
-    out_entries[j + 1] := tmp;
-  end;
+  SortEntriesStrongest(out_entries, n);
   Result := n;
 end;
 
