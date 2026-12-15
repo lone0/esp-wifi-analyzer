@@ -183,12 +183,52 @@ type
 procedure DrawHistoryView(const p: TPlot; const lines: THistLines;
   out labels: TChartLabels);
 procedure BuildFake5GHistLines(out lines: THistLines);
+{ Pure-integer HSV->RGB twin of LVGL's lv_color_hsv_to_rgb for util bands }
+function UtilBandRgb(permille: LongInt): LongWord;
 
 implementation
 
-{ C wifi_analyzer channel_view.c util_band_color via lv_color_hsv_to_rgb }
-function wa_util_band_rgb(permille: LongInt): LongWord; cdecl; external;
 function expf(x: Single): Single; cdecl; external;
+
+function UtilBandRgb(permille: LongInt): LongWord;
+var
+  pm, h, s, v: LongWord;
+  region, remainder, p, q, t, r, g, b: Byte;
+begin
+  if permille < 0 then
+    pm := 0
+  else if permille > 1000 then
+    pm := 1000
+  else
+    pm := LongWord(permille);
+
+  h := 220 - (220 * pm) div 1000;
+  v := 16 + (13 * pm) div 1000;
+
+  { Exact integer arithmetic of LVGL lv_color_hsv_to_rgb(h, 85, v) }
+  h := (h * 255) div 360;
+  s := (85 * 255) div 100;
+  v := (v * 255) div 100;
+
+  region := Byte(h div 43);
+  remainder := Byte((h - LongWord(region) * 43) * 6);
+
+  p := Byte((v * (255 - s)) shr 8);
+  q := Byte((v * (255 - ((s * remainder) shr 8))) shr 8);
+  t := Byte((v * (255 - ((s * (255 - remainder)) shr 8))) shr 8);
+
+  case region of
+    0: begin r := Byte(v); g := t;       b := p;       end;
+    1: begin r := q;       g := Byte(v); b := p;       end;
+    2: begin r := p;       g := Byte(v); b := t;       end;
+    3: begin r := p;       g := q;       b := Byte(v); end;
+    4: begin r := t;       g := p;       b := Byte(v); end;
+  else
+    begin    r := Byte(v); g := p;       b := q;       end;
+  end;
+
+  Result := (LongWord(r) shl 16) or (LongWord(g) shl 8) or LongWord(b);
+end;
 
 var
   gauss_amp: array[0..60] of Single;
@@ -416,7 +456,7 @@ begin
       if x1 >= p.W then
         x1 := p.W - 1;
       if (x1 >= x0) and (k >= 0) then
-        PlotFillRect(p, x0, CH_MT, x1 - x0 + 1, plot_h, wa_util_band_rgb(k), 255);
+        PlotFillRect(p, x0, CH_MT, x1 - x0 + 1, plot_h, UtilBandRgb(k), 255);
     end;
   end
   else
@@ -431,7 +471,7 @@ begin
       if x1 >= p.W then
         x1 := p.W - 1;
       if (x1 >= x0) and (k >= 0) then
-        PlotFillRect(p, x0, CH_MT, x1 - x0 + 1, plot_h, wa_util_band_rgb(k), 255);
+        PlotFillRect(p, x0, CH_MT, x1 - x0 + 1, plot_h, UtilBandRgb(k), 255);
     end;
   end;
 
@@ -643,7 +683,7 @@ begin
 
   { util band (or black if no data) }
   if util_pm >= 0 then
-    PlotFillRect(p, x0, CH_MT, x1 - x0 + 1, plot_h, wa_util_band_rgb(util_pm), 255)
+    PlotFillRect(p, x0, CH_MT, x1 - x0 + 1, plot_h, UtilBandRgb(util_pm), 255)
   else
     PlotFillRect(p, x0, CH_MT, x1 - x0 + 1, plot_h, 0, 255);
   { clear the 2 baseline stroke rows below plot_h so bell/grid alpha does not accumulate }

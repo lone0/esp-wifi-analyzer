@@ -39,6 +39,7 @@ uses
   esp_task,         { vTaskDelay for the parking loop }
   scanner,          { the scan task }
   apstore,          { AP registry (scanner <-> UI) }
+  filterstore,      { NVS filter persistence (loads before ScannerStart) }
   appui;            { status bar + canvas + view chrome }
 
 const
@@ -48,7 +49,7 @@ var
   lvgl_config: TBoardLvglConfig;
   bat_soc, bat_cur, bat_mv: integer;
 
-procedure wa_console_flush_start; cdecl; external;
+procedure wa_console_init; cdecl; external;
 function esp_wifi_stop: esp_err_t; cdecl; external;   { c_wifi.pas binds the same symbol }
 
 type
@@ -68,7 +69,7 @@ begin
 end;
 
 begin
-  wa_console_flush_start;
+  wa_console_init;
   writeln(TAGmsg, ': I WiFi analyzer starting (Mosaico, real scan)');
 
   { canvas buffer: 480x436 ARGB8888, >16 KB -> PSRAM via
@@ -80,6 +81,7 @@ begin
   writeln(TAGmsg, ': I initializing WiFi');
   if not ScannerInit then
     exit;
+  FilterStoreLoad;  { after ScannerInit (NVS init), before ScannerStart }
   esp_register_shutdown_handler(TShutdownHandler(@WaWifiShutdown));
   writeln(TAGmsg, ': I shutdown hook registered (esp_wifi_stop)');
   writeln(TAGmsg, ': I preparing scanner thread');

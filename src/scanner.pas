@@ -3,13 +3,11 @@
 
     PHASE SCAN: esp_wifi_scan_start (AP list for curves/labels).
     PHASE UTIL: per-channel promiscuous dwell in wifi_cfg_shim.c
-      (100 ms/ch, airtime -> per-mille store with TTL). LVGL adapter is
-      paused for each dwell so PSRAM paint cannot overlap RX on the
-      Mosaico MSPI path.
+      (100 ms/ch, airtime -> per-mille store with TTL). Promiscuous RX
+      runs concurrently with LVGL PSRAM paints/DMA on ESP32-S31.
 
   UI handshake: UtilNeedFullPaint + WaitUiPainted so AP curves are drawn
   before util column patches; between dwells the tick patches one strip.
-  WalkActive: UI skips canvas work while a dwell runs.
   ChannelUtilPM reads the C store (-1 = expired/never probed). }
 
 unit scanner;
@@ -20,8 +18,6 @@ interface
 
 var
   ScannerBusy: byte = 0;
-  { 1 while a channel dwell runs (sniff on / LVGL paused) }
-  WalkActive: byte = 0;
   { 1 between dwells / during sweep: prefer column patch over full redraw }
   UtilDeferPaint: byte = 0;
   { channel just measured (1..13); UI patches that column then clears to 0 }
@@ -70,7 +66,7 @@ function wa_util_dwell_channel(ch: cint): cint; cdecl; external;
 procedure wa_util_sweep_end; cdecl; external;
 function wa_util_channel_pm(ch: cint): cint; cdecl; external;
 function wa_util_revision: longword; cdecl; external;
-procedure wa_ui_wait_idle(timeout_ms: cint); cdecl; external;
+function wa_ui_is_active: cint; cdecl; external;
 
 procedure ScannerRequestRescan;
 begin
@@ -90,7 +86,7 @@ begin
   Result := wa_util_revision;
 end;
 
-{ Spin until UI clears UtilNeedFullPaint and finishes LVGL/DMA flush. }
+{ Wait until UI clears UtilNeedFullPaint. }
 procedure WaitUiPainted(timeout_ms: integer);
 var
   waited: integer;
@@ -101,10 +97,9 @@ begin
     vTaskDelay(pdMS_TO_TICKS(5));
     Inc(waited, 5);
   end;
-  wa_ui_wait_idle(timeout_ms);
 end;
 
-{ Spin until UI clears UtilPatchCh and finishes strip DMA flush. }
+{ Wait until UI clears UtilPatchCh. }
 procedure WaitChannelPatched(timeout_ms: integer);
 var
   waited: integer;
@@ -115,7 +110,20 @@ begin
     vTaskDelay(pdMS_TO_TICKS(5));
     Inc(waited, 5);
   end;
-  wa_ui_wait_idle(timeout_ms);
+end;
+
+{ One-way cooperative backoff: yield while user is actively touching/scrolling
+  so UI gets uncontended CPU/SPI bandwidth; UI never blocks on WiFi. }
+procedure WaitUiBackoff(max_ms: integer);
+var
+  waited: integer;
+begin
+  waited := 0;
+  while (wa_ui_is_active <> 0) and (ForceRescan = 0) and (waited < max_ms) do
+  begin
+    vTaskDelay(pdMS_TO_TICKS(20));
+    Inc(waited, 20);
+  end;
 end;
 
 procedure ScanAPs;
@@ -193,6 +201,7 @@ begin
       continue;
     end;
     ForceRescan := 0;
+    WaitUiBackoff(1500);
     ScannerBusy := 1;
 
     ScanAPs;
@@ -207,15 +216,16 @@ begin
     if ForceRescan <> 0 then
       continue;
 
-    { Per channel: abortable dwell → UI patches that strip → next. }
+    { Per channel: yield if UI active, interruptible dwell → UI patches strip → next. }
     UtilDeferPaint := 1;
     wa_util_sweep_begin;
     ch := 1;
     while (ch <= 13) and (ForceRescan = 0) do
     begin
-      WalkActive := 1;
+      WaitUiBackoff(1500);
+      if ForceRescan <> 0 then
+        break;
       dwell_res := wa_util_dwell_channel(ch);
-      WalkActive := 0;
       if ForceRescan <> 0 then
         break;
       if dwell_res > 0 then
@@ -226,8 +236,8 @@ begin
       end
       else if dwell_res = 0 then
       begin
-        { Dwell preempted by UI/touch; wait for UI idle then retry ch }
-        wa_ui_wait_idle(500);
+        { Aborted by UI touch: wait for UI backoff then retry the same ch }
+        WaitUiBackoff(1500);
       end
       else
         Inc(ch);
