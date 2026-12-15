@@ -73,6 +73,10 @@ const
   { label pool: channel view 7 dBm + 25 ch + 10 SSID = 42, history 13 }
   N_LABELS = 48;
 
+  { Mosaico (ESP32-S31) is 2.4 GHz only; keep 5 GHz demo code intact for
+    future dual-band ports, but hide the 5G entry on Mosaico. }
+  ENABLE_5G_VIEW = False;
+
   { view registry: 0 = CH, 1 = HIST }
   VIEW_COUNT = 2;
   VIEW_NAMES: array[0..VIEW_COUNT - 1] of PChar = ('CH', 'HIST');
@@ -1338,6 +1342,8 @@ end;
 
 procedure ApplySpanPreset(mode: integer);
 begin
+  if (mode = 2) and (not ENABLE_5G_VIEW) then
+    exit;
   StyleQuickSpanBtns(mode);
   case mode of
     0: SetChBand5G(false);
@@ -1623,6 +1629,11 @@ begin
   lv_obj_set_size(row1, 448, 34);
   for i := 0 to 2 do
   begin
+    if (i = 2) and (not ENABLE_5G_VIEW) then
+    begin
+      quick_span_btns[i] := nil;
+      continue;
+    end;
     quick_span_btns[i] := lv_button_create(row1);
     FlexGrow(quick_span_btns[i], 1);
     lv_obj_set_size(quick_span_btns[i], 0, 34);

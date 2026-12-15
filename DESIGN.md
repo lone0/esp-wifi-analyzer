@@ -435,11 +435,13 @@ NVS C++ 侧只缺 3 个 `libstdc++` 符号，由 `wifi_cfg_shim.c` 以 asm 名�
 
 ```sh
 # IDF 构建：产出归档树
-. /mnt/storage/esp-idf-v6.1/export.sh
+. /path/to/esp-idf/export.sh
 idf.py --preview build
 
 # Pascal 构建：产出 src/wifi_analyzer.{elf,bin}
-. /mnt/storage/fpc-cross/esp-cfg/env-6.1.sh && esp-env-esp32s31
+export ESP_FPC_ROOT=/path/to/fpc-cross
+export ESP32_SDK_PROJECT=$(pwd)
+export ESP_IDF_VERSION=6.1
 idf.py --preview pas
 ```
 
